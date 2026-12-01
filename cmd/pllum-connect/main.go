@@ -219,7 +219,9 @@ func networks(st *store.Store, dir string, key [32]byte, emit network.Emit, opts
 		wa,
 		ig,
 		m,
-		linkedin.New(st, dir, key, emit.For(linkedin.Name), linkedin.Options{Media: media, HistoryQueue: opts.historyQueue, NewChats: opts.newChats[linkedin.Name]}),
+		// Its groups need its new chats (Options.NewGroups alone turns nothing on).
+		linkedin.New(st, dir, key, emit.For(linkedin.Name), linkedin.Options{Media: media, HistoryQueue: opts.historyQueue,
+			NewChats: opts.newChats[linkedin.Name], NewGroups: opts.newGroups[linkedin.Name]}),
 	}
 }
 

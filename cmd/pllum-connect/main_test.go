@@ -387,8 +387,8 @@ func TestNewGroupsFlagIsOffByDefault(t *testing.T) {
 	all := map[string]bool{"instagram": true, "messenger": true, "linkedin": true}
 	tried := groupsAnswer(t, networks(st, dir, key, network.Emit(func(map[string]any) {}), options{historyQueue: true, newChats: all}),
 		func(name string) wire.Kind { return wire.Unsupported })
-	if !tried["whatsapp"] || !tried["instagram"] {
-		t.Errorf("WhatsApp and Instagram were not both asked: %v", tried)
+	if !tried["whatsapp"] || !tried["instagram"] || !tried["linkedin"] {
+		t.Errorf("WhatsApp, Instagram and LinkedIn were not all asked: %v", tried)
 	}
 	if groups, ok := parseNewGroups("", all); !ok || len(groups) != 0 {
 		t.Errorf("no --new-groups named %v, %v; want none", groups, ok)
@@ -502,8 +502,8 @@ func TestNewGroupsNeverTurnsOnMessenger(t *testing.T) {
 		}
 	}
 	tried := groupsAnswer(t, nets, func(name string) wire.Kind { return wire.Unsupported })
-	if !tried["whatsapp"] || !tried["instagram"] {
-		t.Errorf("WhatsApp and Instagram were not both asked: %v", tried)
+	if !tried["whatsapp"] || !tried["instagram"] || !tried["linkedin"] {
+		t.Errorf("WhatsApp, Instagram and LinkedIn were not all asked: %v", tried)
 	}
 }
 
@@ -530,8 +530,8 @@ func TestNewGroupsWhatsAppTurnsOnWhatsAppOnly(t *testing.T) {
 			}
 			return wire.Unsupported
 		})
-	if !tried["whatsapp"] || !tried["instagram"] {
-		t.Errorf("WhatsApp and Instagram were not both asked: %v", tried)
+	if !tried["whatsapp"] || !tried["instagram"] || !tried["linkedin"] {
+		t.Errorf("WhatsApp, Instagram and LinkedIn were not all asked: %v", tried)
 	}
 }
 
@@ -559,8 +559,44 @@ func TestNewGroupsInstagramTurnsOnInstagramOnly(t *testing.T) {
 			}
 			return wire.Unsupported
 		})
-	if !tried["whatsapp"] || !tried["instagram"] {
-		t.Errorf("WhatsApp and Instagram were not both asked: %v", tried)
+	if !tried["whatsapp"] || !tried["instagram"] || !tried["linkedin"] {
+		t.Errorf("WhatsApp, Instagram and LinkedIn were not all asked: %v", tried)
+	}
+}
+
+// --new-groups linkedin (with --new-chats linkedin) reaches LinkedIn: a
+// group there is no longer unsupported (it is notConnected, as nothing is
+// signed in), and every other network's still is. Handed the option
+// without its new chats, LinkedIn starts none.
+func TestNewGroupsLinkedInTurnsOnLinkedInOnly(t *testing.T) {
+	dir := t.TempDir()
+	var key [32]byte
+	st, err := store.Open(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	chats := map[string]bool{"instagram": true, "messenger": true, "linkedin": true}
+	groups, ok := parseNewGroups("linkedin", chats)
+	if !ok || !groups["linkedin"] || len(groups) != 1 {
+		t.Fatalf("--new-groups linkedin with --new-chats linkedin gave %v, %v", groups, ok)
+	}
+	tried := groupsAnswer(t, networks(st, dir, key, network.Emit(func(map[string]any) {}),
+		options{newChats: chats, newGroups: groups}),
+		func(name string) wire.Kind {
+			if name == "linkedin" {
+				return wire.NotConnected
+			}
+			return wire.Unsupported
+		})
+	if !tried["linkedin"] {
+		t.Errorf("LinkedIn was not asked: %v", tried)
+	}
+	tried = groupsAnswer(t, networks(st, dir, key, network.Emit(func(map[string]any) {}),
+		options{newChats: map[string]bool{"instagram": true}, newGroups: map[string]bool{"linkedin": true}}),
+		func(name string) wire.Kind { return wire.Unsupported })
+	if !tried["linkedin"] {
+		t.Errorf("LinkedIn was not asked: %v", tried)
 	}
 }
 
@@ -576,11 +612,14 @@ func groupsAnswer(t *testing.T, nets []network.Network, want func(name string) w
 		if !ok {
 			continue // no way to start one at all
 		}
-		// Only WhatsApp's groups take a name.
+		// Only WhatsApp's groups take a name. LinkedIn's members are member IDs.
 		g := &network.NewGroup{Members: []network.Recipient{{UserID: "2000011"}, {UserID: "2000022"}}}
-		if n.Name() == "whatsapp" {
+		switch n.Name() {
+		case "whatsapp":
 			g.Name = "Invented Name"
 			g.Members = []network.Recipient{{Phone: "+10000000001"}, {Phone: "+10000000002"}}
+		case "linkedin":
+			g.Members = []network.Recipient{{UserID: "ACoAAInventedOne0001"}, {UserID: "ACoAAInventedTwo0001"}}
 		}
 		tried[n.Name()] = true
 		_, _, err := ng.SendToGroup(context.Background(), network.Outgoing{Group: g, Text: "invented hello", ClientID: "client-invented-1"})

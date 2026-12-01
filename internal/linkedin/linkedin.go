@@ -81,6 +81,9 @@ type liClient interface {
 	// NewChat is the patched library's (PLLUM-CHANGES.md, change 4): his
 	// text to one member, under the origin token, asked once.
 	NewChat(ctx context.Context, participant linkedingo.URN, text string, originToken string) (*linkedingo.MessageSentResponse, error)
+	// NewGroupChat is the patched library's (PLLUM-CHANGES.md, change 5):
+	// his text to 2 to 10 members, under the origin token, asked once.
+	NewGroupChat(ctx context.Context, participants []linkedingo.URN, text string, originToken string) (*linkedingo.MessageSentResponse, error)
 	UploadMedia(ctx context.Context, mediaUploadType linkedingo.MediaUploadType, filename, contentType string, size int, r io.Reader) (linkedingo.URN, error)
 	SendReaction(ctx context.Context, messageURN linkedingo.URN, emoji string) error
 	RemoveReaction(ctx context.Context, messageURN linkedingo.URN, emoji string) error
@@ -113,6 +116,10 @@ type Options struct {
 	// NewChats lets the network start a one-to-one with his first message
 	// (newchat.go; --new-chats linkedin): at most three a local day.
 	NewChats bool
+	// NewGroups lets the network start a group with his first message
+	// (newgroup.go; --new-groups linkedin), only with NewChats: at most one
+	// a local day, each also one of the day's new chats.
+	NewGroups bool
 }
 
 // realClient is linkedingo's client, with the page's User-Agent in place of
@@ -215,6 +222,9 @@ type LinkedIn struct {
 	// check to the kept send.
 	newChats *network.NewChats
 	ncmu     sync.Mutex
+	// newGroups: new groups (newgroup.go), with Options.NewGroups and
+	// Options.NewChats only.
+	newGroups bool
 
 	// The media folder every network shares (media.go).
 	media *mediacache.Cache
@@ -263,6 +273,11 @@ func New(st *store.Store, dir string, key [32]byte, emit network.Emit, opts Opti
 	}
 	if opts.NewChats {
 		l.newChats = &network.NewChats{Values: l.values, Clock: networkClock{l}, PerDay: network.LinkedInNewChatsPerDay}
+		if opts.NewGroups {
+			// A group is also one of the day's new chats: it needs them.
+			l.newChats.GroupsPerDay = network.LinkedInNewGroupsPerDay
+			l.newGroups = true
+		}
 	}
 	if l.bq != nil || l.newChats != nil {
 		// Any pause status, live work's included, holds the queue and the

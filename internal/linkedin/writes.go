@@ -86,6 +86,10 @@ type sendRequest struct {
 	Emoji       string `json:"emoji,omitempty"`
 	NewChat     bool   `json:"newChat,omitempty"` // a new chat's first message (newchat.go): no chat row until LinkedIn answers
 	Person      string `json:"person,omitempty"`  // a new chat's person, by member ID
+	// Members are a send to several people's member IDs (newgroup.go): a
+	// new group's, or a group's that held them.
+	Members  []string `json:"members,omitempty"`
+	NewGroup bool     `json:"newGroup,omitempty"` // a new group's first message: no chat row until LinkedIn answers
 }
 
 // writeGate is the run a write may be asked on now: he is signed in (live,
@@ -193,6 +197,12 @@ func writeErr(ran bool, raw, err error) error {
 // send's ID and sends nothing more; a failed one is done, and the key makes
 // a new send. A file over 20 MB is tooLarge before anything is kept.
 func (l *LinkedIn) Send(ctx context.Context, m network.Outgoing) (string, error) {
+	return l.send(ctx, m, nil)
+}
+
+// send is Send, for a send to several people into the group that holds
+// them (members, their member IDs) when members is set.
+func (l *LinkedIn) send(ctx context.Context, m network.Outgoing, members []string) (string, error) {
 	if m.ClientID != "" {
 		if chat, ok := l.st.ChatFor(Name, m.ChatID); ok {
 			o, held, err := l.keyed(m.ClientID, chat)
@@ -214,7 +224,7 @@ func (l *LinkedIn) Send(ctx context.Context, m network.Outgoing) (string, error)
 	if err != nil {
 		return "", err
 	}
-	req := sendRequest{Text: m.Text, OriginToken: uuid.NewString()}
+	req := sendRequest{Text: m.Text, OriginToken: uuid.NewString(), Members: members}
 	if strings.HasPrefix(m.ReplyTo, linePrefix) {
 		req.ReplyTo = m.ReplyTo // a line only Beeper's copy holds has no URN LinkedIn knows
 	}
@@ -270,31 +280,46 @@ func (l *LinkedIn) SendFor(clientID string) (string, error) {
 
 // SendState is what became of a send: sending, sent, failed with its kind,
 // or unknown (asked with no answer, cut off by a restart, or never held).
-// Its lineID is the server's to read from the outbox.
+// A send to several people names the chat it went to (ChatID) once the
+// store holds it. Its lineID is the server's to read from the outbox.
 func (l *LinkedIn) SendState(messageID string) network.SendState {
 	o, ok, err := l.st.Outgoing(Name, messageID)
 	if err != nil || !ok {
 		return network.SendState{State: network.SendUnknown}
 	}
+	st := network.SendState{State: network.SendUnknown}
 	switch o.State {
 	case store.OutSent:
-		return network.SendState{State: network.SendSent}
+		st.State = network.SendSent
 	case store.OutFailed:
-		return network.SendState{State: network.SendFailed, Kind: wire.Kind(o.Fail)}
+		st.State, st.Kind = network.SendFailed, wire.Kind(o.Fail)
 	case store.OutSending:
-		return network.SendState{State: network.SendSending}
+		st.State = network.SendSending
 	}
-	return network.SendState{State: network.SendUnknown}
+	var req sendRequest
+	if json.Unmarshal(o.Request, &req) == nil && len(req.Members) > 0 && !strings.HasPrefix(o.ChatID, newGroupPrefix) {
+		if held, ok := l.st.ChatFor(Name, o.ChatID); ok && isConversation(held) {
+			st.ChatID = held
+		}
+	}
+	return st
 }
 
 // forgetCutOff makes every write still sending unknown: it may have reached
-// LinkedIn before the helper stopped, so it is never sent again.
+// LinkedIn before the helper stopped, so it is never sent again. The one
+// exception is a new group whose NewGroupChat was never asked (its mark is
+// kept before the ask): nothing of it reached LinkedIn, so it fails
+// refused, and its key may start it again.
 func (l *LinkedIn) forgetCutOff() {
 	rows, err := l.st.OutgoingSending(Name)
 	if err != nil {
 		return
 	}
 	for _, o := range rows {
+		if neverAskedGroup(o) {
+			l.fail(o.ID, wire.Refused)
+			continue
+		}
 		_ = l.st.SetOutgoingState(Name, o.ID, store.OutUnknown, "")
 	}
 }
@@ -412,6 +437,10 @@ func (l *LinkedIn) deliver(base context.Context, id string) {
 	}
 	if req.NewChat {
 		l.deliverNew(base, id, o, req)
+		return
+	}
+	if req.NewGroup {
+		l.deliverGroup(base, id, o, req)
 		return
 	}
 	gen, cli := l.running()
