@@ -27,7 +27,9 @@ import (
 // v0.0.0-20261116172437-19d61352436f (group.go CreateGroup, tctoken.go
 // ensureTCToken), for the hand test to hold against WhatsApp's own app:
 //
-//   - CreateGroup sends one IQ (w:g2, set, to g.us): a `create` node with
+//   - CreateGroupOnce (creategroup.go) sends CreateGroup's one IQ (w:g2,
+//     set, to g.us), with whatsmeow's re-send after a reconnect turned off
+//     (NoRetry; creategroup_test.go): a `create` node with
 //     the name as its subject, one `participant` per member (a LID member
 //     also carries its number as phone_number, read from the device's own
 //     LID map), member_add_mode all_member_add, ephemeral expiration 0 and
@@ -41,7 +43,7 @@ import (
 //     start a local prune of expired tokens in the same database. No token
 //     is asked for or issued, and IsOnWhatsApp is never asked.
 //   - The first message then goes as any group send does: whatsmeow asks
-//     the new group's info (a w:g2 get) since CreateGroup does not fill its
+//     the new group's info (a w:g2 get) since the create does not fill its
 //     group cache, then the members' devices (usync) and any missing
 //     prekeys, and sends the message.
 
@@ -499,6 +501,30 @@ func TestAnUnreadableAnswerIsUnknown(t *testing.T) {
 	neverAgain(t, r, c, id, "client-invented-g20")
 }
 
+// C1: "not connected" from the create is no proof it never left. whatsmeow
+// answers ErrNotConnected after the frame went out too (request.go
+// retryFrame: the socket gone once its reconnect wait ends), and the one
+// try's cut connection is a DisconnectedError: either may mean the group
+// was made. Unknown, counted, no hold, and never asked again: not by a
+// reconnect, a repeat under the key (his Try again), or a restart.
+func TestACreateCutOffByTheConnectionIsUnknown(t *testing.T) {
+	for _, err := range []error{
+		whatsmeow.ErrNotConnected,
+		&whatsmeow.DisconnectedError{Action: "info query"},
+	} {
+		t.Run(err.Error(), func(t *testing.T) {
+			r, c := groupRig(t)
+			c.with(func() { c.createErr = err })
+			id, _ := r.sendToGroup(groupOf(groupName, aliceJID, bobJID), "invented hello", "client-invented-c1")
+			if st := r.waitState(id, network.SendUnknown); st.Kind != "" || st.ChatID != "" {
+				t.Errorf("sendStatus = %+v, want unknown with no chat", st)
+			}
+			r.counts(network.WhatsAppNewGroupsPerDay-1, network.WhatsAppNewChatsPerDay-1) // counted, not held
+			neverAgain(t, r, c, id, "client-invented-c1")
+		})
+	}
+}
+
 // A local failure before anything is sent (the device's token or LID map
 // can't be read) is unknown too: never asked again, and no hold.
 func TestALocalFailureBeforeTheAskIsUnknown(t *testing.T) {
@@ -648,10 +674,11 @@ func TestABadNameIsABadRequest(t *testing.T) {
 	}
 }
 
-// A new group kept from a run with --new-groups is not made by a run
-// without it: it fails unsupported and nothing is asked.
+// A new group's job run without --new-groups (a row the start could not
+// settle) fails unsupported and asks nothing.
 func TestAGroupLeftWaitingIsNotMadeWithoutTheFlag(t *testing.T) {
 	r := newRig(t, true)
+	r.start()
 	body, err := json.Marshal(sendRequest{Text: "invented hello", Kind: "text",
 		Group: &groupRequest{Members: []string{aliceJID.String(), bobJID.String()}, Name: groupName}})
 	if err != nil {
@@ -700,6 +727,78 @@ func TestAGroupCutOffWhileAskedIsNeverAskedAgain(t *testing.T) {
 	}
 	if n := c.writes(); n != 0 {
 		t.Errorf("%d writes after the repeat", n)
+	}
+}
+
+// neverAskedRow keeps a new group's send as a run that stopped before its
+// turn leaves it: waiting for its group, its message never built.
+func neverAskedRow(t *testing.T, r *rig, id, client string) {
+	t.Helper()
+	body, err := json.Marshal(sendRequest{Text: "invented hello", Kind: "text",
+		Group: &groupRequest{Members: []string{aliceJID.String(), bobJID.String()}, Name: groupName}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.st.PutOutgoing(Name, store.Outgoing{ID: id, ChatID: newGroupPrefix + id, Kind: outMessage,
+		Client: client, MadeMs: base, Request: body}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// I2: a new group an earlier run kept and never asked (the helper stopped
+// inside its wait) is failed notConnected at the next start, before any
+// connection, as Instagram's and LinkedIn's are: never made later (Pllum
+// has shown it Not confirmed by then, and its count was taken on another
+// day). Its counts are kept, and its key may start it again.
+func TestAGroupNeverAskedIsFailedAtTheNextStart(t *testing.T) {
+	r, _ := groupRig(t)
+	const id = "3EB0F0000000000000079"
+	if err := r.w.newChats.TakeGroup(); err != nil { // the earlier run's count
+		t.Fatal(err)
+	}
+	neverAskedRow(t, r, id, "client-invented-i2")
+	r.restart()
+	if st := r.w.SendState(id); st.State != network.SendFailed || st.Kind != wire.NotConnected {
+		t.Fatalf("at the start the group never asked is %+v, want failed notConnected", st)
+	}
+	r.counts(network.WhatsAppNewGroupsPerDay-1, network.WhatsAppNewChatsPerDay-1) // kept, not given back
+	c := r.client()
+	c.dispatch(&events.Connected{})
+	c.dispatch(&events.OfflineSyncCompleted{})
+	time.Sleep(30 * time.Millisecond)
+	if n := c.writes(); n != 0 {
+		t.Fatalf("%d writes on connecting: a group never asked was made later", n)
+	}
+	knowPeople(t, r)
+	again, _ := r.sendToGroup(groupOf(groupName, aliceJID, bobJID), "invented hello", "client-invented-i2")
+	if again == id {
+		t.Fatalf("the key answered the failed send %q, want a new one", again)
+	}
+	r.waitState(again, network.SendSent)
+	if n := len(c.createsMade()); n != 1 {
+		t.Errorf("CreateGroup was asked %d times, want once for the new send", n)
+	}
+}
+
+// The same holds for a never-asked group the start could not see (kept
+// after it, as a store read that failed at the start leaves one): when its
+// turn comes from the store rather than from this run's own SendToGroup,
+// it is failed notConnected and nothing is asked.
+func TestAGroupNeverAskedFromTheStoreIsNeverMade(t *testing.T) {
+	r := newRig(t, true)
+	r.groups = true
+	r.w.WithNewGroups()
+	r.start()
+	const id = "3EB0F0000000000000080"
+	neverAskedRow(t, r, id, "client-invented-i2b")
+	c := r.live()
+	knowPeople(t, r)
+	if st := r.waitState(id, network.SendFailed); st.Kind != wire.NotConnected {
+		t.Errorf("the group is %+v, want failed notConnected", st)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if n := c.writes(); n != 0 {
+		t.Errorf("%d writes for a group never asked", n)
 	}
 }
 

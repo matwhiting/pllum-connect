@@ -100,13 +100,13 @@ type fakeClient struct {
 	checkErr   error             // when set, IsOnWhatsApp fails with it
 	checkBlock chan struct{}     // when set, IsOnWhatsApp waits for it or its context
 
-	// CreateGroup: every request, and how it answers. A group made is
+	// CreateGroupOnce: every request, and how it answers. A group made is
 	// madeGroupJID(n) for the n-th group; each member is answered as asked
 	// (by number, or as the LID answerLID gives for their digits), with the
 	// error refuseAdd gives for their digits, and him as its superadmin.
 	creates     []whatsmeow.ReqCreateGroup
-	createErr   error         // when set, CreateGroup fails with it
-	createBlock chan struct{} // when set, CreateGroup waits for it or its context
+	createErr   error         // when set, CreateGroupOnce fails with it
+	createBlock chan struct{} // when set, CreateGroupOnce waits for it or its context
 	refuseAdd   map[string]int
 	answerLID   map[string]types.JID
 }
@@ -293,8 +293,10 @@ func madeGroupJID(n int) types.JID {
 	return types.NewJID(fmt.Sprintf("1200000000000001%02d", n), types.GroupServer)
 }
 
-// CreateGroup keeps the request, then waits, fails or makes the group.
-func (f *fakeClient) CreateGroup(ctx context.Context, req whatsmeow.ReqCreateGroup) (*types.GroupInfo, error) {
+// CreateGroupOnce keeps the request (as CreateGroup's name and
+// participants), then waits, fails or makes the group.
+func (f *fakeClient) CreateGroupOnce(ctx context.Context, name string, participants []types.JID) (*types.GroupInfo, error) {
+	req := whatsmeow.ReqCreateGroup{Name: name, Participants: participants}
 	kept := req
 	kept.Participants = append([]types.JID(nil), req.Participants...)
 	f.mu.Lock()
@@ -326,7 +328,7 @@ func (f *fakeClient) CreateGroup(ctx context.Context, req whatsmeow.ReqCreateGro
 	return info, nil
 }
 
-// createsMade are the CreateGroup requests so far.
+// createsMade are the CreateGroupOnce requests so far.
 func (f *fakeClient) createsMade() []whatsmeow.ReqCreateGroup {
 	f.mu.Lock()
 	defer f.mu.Unlock()

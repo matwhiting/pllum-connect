@@ -787,11 +787,19 @@ func TestAGroupNeverAskedIsFailedAtTheNextStart(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := h.g.newChats.TakeGroup(); err != nil { // the earlier run's count
+		t.Fatal(err)
+	}
 	m := h.m
 	h.close()
 	h2 := openHarness(t, dir, m, withNewGroups)
-	if st := h2.g.SendState("otid:5550000000000077"); st.State != network.SendFailed {
-		t.Errorf("a group never asked is %+v after a restart, want failed", st)
+	if left := h2.g.newChats.GroupsLeft(); left != network.InstagramNewGroupsPerDay-1 {
+		t.Errorf("%d groups left after the restart, want the count kept", left)
+	}
+	// notConnected, never refused: Pllum reads a group's refused as
+	// Instagram saying no, and nothing reached Instagram.
+	if st := h2.g.SendState("otid:5550000000000077"); st.State != network.SendFailed || st.Kind != wire.NotConnected {
+		t.Errorf("a group never asked is %+v after a restart, want failed notConnected", st)
 	}
 	if st := h2.g.SendState("otid:5550000000000079"); st.State != network.SendUnknown {
 		t.Errorf("a group asked is %+v after a restart, want unknown", st)

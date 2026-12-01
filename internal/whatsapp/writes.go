@@ -36,10 +36,11 @@ import (
 // with appstate.BuildMute or BuildMarkChatAsRead), a request that his phone
 // upload a photo again (SendMediaRetryReceipt), unlinking on his
 // Disconnect (Logout), and a new group of people the device already knows
-// with a name, for his message (CreateGroup, only from SendToGroup, behind
-// --new-groups, newgroup.go). Never presence, typing, edits, deletes,
-// archive, pins, any other group change, profile, blocking, Status or
-// Channels. *whatsmeow.Client satisfies it.
+// with a name, for his message (CreateGroupOnce: CreateGroup's request,
+// asked once, only from SendToGroup, behind --new-groups, newgroup.go and
+// creategroup.go). Never presence, typing, edits, deletes, archive, pins,
+// any other group change, profile, blocking, Status or Channels.
+// liveClient (whatsmeow's client) satisfies it.
 type waWriter interface {
 	GenerateMessageID() types.MessageID
 	SendMessage(ctx context.Context, to types.JID, message *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
@@ -49,10 +50,10 @@ type waWriter interface {
 	Download(ctx context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error)
 	SendMediaRetryReceipt(ctx context.Context, message *types.MessageInfo, mediaKey []byte) error
 	Logout(ctx context.Context) error
-	CreateGroup(ctx context.Context, req whatsmeow.ReqCreateGroup) (*types.GroupInfo, error)
+	CreateGroupOnce(ctx context.Context, name string, participants []types.JID) (*types.GroupInfo, error)
 }
 
-var _ waWriter = (*whatsmeow.Client)(nil)
+var _ waWriter = liveClient{}
 
 const (
 	// sendWait is how long a send made while offline waits for the

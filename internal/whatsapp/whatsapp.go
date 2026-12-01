@@ -65,8 +65,8 @@ var (
 )
 
 // waClient is what the adapter uses of whatsmeow's client to sign in, stay
-// connected and read history. *whatsmeow.Client satisfies it; tests use a
-// fake.
+// connected and read history. liveClient (whatsmeow's client) satisfies
+// it; tests use a fake.
 type waClient interface {
 	AddEventHandlerWithSuccessStatus(handler whatsmeow.EventHandlerWithSuccessStatus) uint32
 	GetQRChannel(ctx context.Context) (<-chan whatsmeow.QRChannelItem, error)
@@ -132,6 +132,7 @@ type WhatsApp struct {
 	smu       sync.Mutex
 	queue     []sendJob       // sends waiting to go, in the order they were made
 	inflight  map[string]bool // sends being tried now
+	ownGroups map[string]bool // new groups this run's SendToGroup kept
 	sendKick  chan struct{}   // wakes the sender
 	onlineGen atomic.Int64    // counts each time the state enters catchingUp or live
 	requeue   atomic.Bool     // every send still sending is due to go again
@@ -182,7 +183,7 @@ func New(st *store.Store, dir string, key [32]byte, emit network.Emit) *WhatsApp
 		dir:       dir,
 		key:       key,
 		emit:      emit,
-		newClient: func(dev *wastore.Device) waClient { return newWhatsmeowClient(dev) },
+		newClient: func(dev *wastore.Device) waClient { return liveClient{newWhatsmeowClient(dev)} },
 		clock:     network.RealClock{},
 		kick:      make(chan struct{}, 1),
 		state:     network.NotConnected,
@@ -191,6 +192,7 @@ func New(st *store.Store, dir string, key [32]byte, emit network.Emit) *WhatsApp
 		hFull:     map[string]bool{},
 		sendKick:  make(chan struct{}, 1),
 		inflight:  map[string]bool{},
+		ownGroups: map[string]bool{},
 		media:     mediacache.New(dir, key),
 		mretry:    map[string]chan *events.MediaRetry{},
 	}
@@ -329,6 +331,9 @@ func (w *WhatsApp) Start(ctx context.Context) error {
 		// deleted it), the chats are here and a QR scan continues them.
 		w.setState(w.signedOut(), "")
 	}
+	// A new group an earlier run kept and never asked is failed now,
+	// before anything can be sent (newgroup.go).
+	w.failUnaskedGroups()
 	w.worker.Add(2)
 	go w.historyLoop(w.ctx)
 	go w.sendLoop(w.ctx)

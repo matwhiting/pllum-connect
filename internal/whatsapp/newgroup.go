@@ -35,16 +35,19 @@ import (
 // (network.NewChats.TakeGroup: at most WhatsAppNewGroupsPerDay a local day,
 // each also one of the day's new chats, none during a hold), kept in the
 // outbox under the caller's key, and made in the background as one job:
-// CreateGroup once, with only the name and the members' numbers; the group
-// is stored as soon as WhatsApp has made it (every member sees it then),
-// then his message goes into it as any send. A member WhatsApp would not
+// CreateGroup's request with only the name and the members' numbers, sent
+// once with whatsmeow's own retry off (creategroup.go); the group is
+// stored as soon as WhatsApp has made it (every member sees it then), then
+// his message goes into it as any send. A member WhatsApp would not
 // add (their privacy needs an invite) is not invited; the message goes to
 // those added and sendStatus counts the rest as notAdded. A group nobody
 // could be added to is failed refused, and holds new chats and groups a
 // day, as does any refusal of the group or of its first message. A group
-// whose ask may have reached WhatsApp without an answer is unknown, and
-// like every group asked, never asked again; if its message fails, the
-// group stays and a send into it (by chatID) is the way to try again.
+// whose ask may have reached WhatsApp without an answer (not connected
+// included) is unknown, and like every group asked, never asked again; if
+// its message fails, the group stays and a send into it (by chatID) is the
+// way to try again. A group the helper stopped before asking is failed
+// notConnected at the next start, keeping its counts.
 
 // newGroupPrefix starts the chat a new group's send is kept under until
 // WhatsApp has made the group: newgroup:<message ID>. It is no JID, so
@@ -221,8 +224,43 @@ func (w *WhatsApp) SendToGroup(ctx context.Context, m network.Outgoing) (string,
 		}
 		return "", "", err
 	}
+	w.smu.Lock()
+	w.ownGroups[id] = true
+	w.smu.Unlock()
 	w.enqueue(sendJob{id: id, madeMs: now.UnixMilli(), deadline: now.Add(sendWait)})
 	return id, "", nil
+}
+
+// unaskedGroup reports whether a row is a new group never asked: still
+// waiting for its group, its message (kept before the ask) never built.
+func unaskedGroup(o store.Outgoing) bool {
+	return strings.HasPrefix(o.ChatID, newGroupPrefix) && len(o.Message) == 0
+}
+
+// failUnaskedGroups fails every new group an earlier run kept and never
+// asked (the helper stopped inside its wait) with notConnected, as
+// Instagram's and LinkedIn's are at their start: it is never made later,
+// when Pllum has shown it Not confirmed and its count was taken on another
+// day. Its counts are kept, and its key may start it again (repeatGroup).
+// It runs at start, before any send can be kept; a store that can't be
+// read leaves the rows to makeGroup, which fails them the same way.
+func (w *WhatsApp) failUnaskedGroups() {
+	rows, err := w.st.OutgoingSending(Name)
+	if err != nil {
+		return
+	}
+	for _, o := range rows {
+		if unaskedGroup(o) {
+			w.fail(o.ID, wire.NotConnected)
+		}
+	}
+}
+
+// ownGroup reports whether this run's SendToGroup kept the new group id.
+func (w *WhatsApp) ownGroup(id string) bool {
+	w.smu.Lock()
+	defer w.smu.Unlock()
+	return w.ownGroups[id]
 }
 
 // repeatGroup answers a send to several people already kept under the
@@ -259,21 +297,24 @@ func inGroup(chat string) bool {
 	return err == nil && j.Server == types.GroupServer
 }
 
-// makeGroup is a new group's job before its message: CreateGroup asked
-// once, the group stored at once, and the send as it now is (into the
-// group, its message built). A group with exactly these people the store
-// already holds (made by an earlier job under another key) is not made
-// again: the send moves into it, its counts given back. It answers an
-// error, with the send settled, when the message is not to go:
+// makeGroup is a new group's job before its message: CreateGroupOnce
+// asked once (creategroup.go), the group stored at once, and the send as
+// it now is (into the group, its message built). A group with exactly
+// these people the store already holds (made by an earlier job under
+// another key) is not made again: the send moves into it, its counts given
+// back. It answers an error, with the send settled, when the message is
+// not to go:
 //   - without --new-groups (a send kept by a run that had it): failed
 //     unsupported, nothing asked;
 //   - asked before and never settled (a cut-off, a restart): unknown, never
 //     asked again;
+//   - kept by an earlier run and never asked (one the start did not fail):
+//     failed notConnected, nothing asked, its counts kept;
 //   - held since it was kept: failed newChatHold, nothing asked, its counts
 //     given back;
-//   - the socket was down: failed offline, nothing asked;
-//   - no answer in time, the connection cut off while waiting, or an
-//     answer (or an error) that is not WhatsApp's refusal: unknown;
+//   - no answer in time, the connection cut off while waiting, "not
+//     connected", or an answer (or an error) that is not WhatsApp's
+//     refusal: unknown;
 //   - WhatsApp answered with an error: failed refused (rateLimited for a
 //     rate limit), and new chats and groups held a day;
 //   - nobody could be added: the group stored, failed refused, held a day.
@@ -285,6 +326,12 @@ func (w *WhatsApp) makeGroup(ctx context.Context, cli waClient, o store.Outgoing
 	if len(o.Message) > 0 {
 		_ = w.st.SetOutgoingState(Name, o.ID, store.OutUnknown, "")
 		return o, req, errUnclear
+	}
+	if !w.ownGroup(o.ID) {
+		// Kept by an earlier run and never asked (one the start could not
+		// fail): failed notConnected, its counts kept, never made later.
+		w.fail(o.ID, wire.NotConnected)
+		return o, req, errNotConnected
 	}
 	participants := make([]types.JID, 0, len(req.Group.Members))
 	ids := make([][]string, 0, len(req.Group.Members))
@@ -332,16 +379,16 @@ func (w *WhatsApp) makeGroup(ctx context.Context, cli waClient, o store.Outgoing
 		return o, req, errUnclear // nothing asked; tried again
 	}
 	o.Message = b
-	info, err := cli.CreateGroup(ctx, whatsmeow.ReqCreateGroup{Name: req.Group.Name, Participants: participants})
+	info, err := cli.CreateGroupOnce(ctx, req.Group.Name, participants)
 	if err != nil {
 		var iq *whatsmeow.IQError
-		switch {
-		case errors.Is(err, whatsmeow.ErrNotConnected):
-			w.fail(o.ID, wire.Offline)
-			return o, req, errOffline
-		case unclearSend(err) || !errors.As(err, &iq):
-			// No answer, or one that can't be read (the group may have
-			// been made): unknown, never asked again.
+		if unclearSend(err) || !errors.As(err, &iq) {
+			// No answer, one that can't be read, the one try's connection
+			// cut (DisconnectedError), or anything else once the ask may
+			// have gone. That includes "not connected": whatsmeow answers
+			// it after a frame went out where it retries (retryFrame), and
+			// it is no proof here either. The group may have been made:
+			// unknown, never asked again.
 			_ = w.st.SetOutgoingState(Name, o.ID, store.OutUnknown, "")
 			return o, req, errUnclear
 		}

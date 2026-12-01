@@ -137,9 +137,9 @@ func (c *tripClient) IsOnWhatsApp(ctx context.Context, phones []string) ([]types
 	return c.inner.IsOnWhatsApp(ctx, phones)
 }
 
-func (c *tripClient) CreateGroup(ctx context.Context, req whatsmeow.ReqCreateGroup) (*types.GroupInfo, error) {
-	c.hit("CreateGroup")
-	return c.inner.CreateGroup(ctx, req)
+func (c *tripClient) CreateGroupOnce(ctx context.Context, name string, participants []types.JID) (*types.GroupInfo, error) {
+	c.hit("CreateGroupOnce")
+	return c.inner.CreateGroupOnce(ctx, name, participants)
 }
 
 // tripRig is a paired, live adapter whose client is a tripClient.

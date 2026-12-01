@@ -240,6 +240,43 @@ func TestARepeatedNewChatIsTheSameSend(t *testing.T) {
 	}
 }
 
+// The one-to-one side of C1 (phase 4 review): "not connected" after a new
+// chat's first message may have gone (whatsmeow's retryFrame, request.go,
+// answers it once the frame is out and no socket came back) is never a
+// failure his key could send again as a new message. The send stays his
+// one send: a repeat under the key answers it, nothing is counted or
+// checked again, and the only send after it is that same built message
+// under the same ID, which WhatsApp keeps once (Ruling 10).
+func TestANewChatCutOffAfterItsMessageIsNeverASecondMessage(t *testing.T) {
+	r, c := newChatRig(t)
+	c.with(func() { c.sendErr = whatsmeow.ErrNotConnected })
+	id, _ := r.sendTo(phoneTo(carolJID), "invented hello", "client-invented-nc1")
+	c.attempts(t, 1)
+	time.Sleep(20 * time.Millisecond)
+	if st := r.w.SendState(id); st.State == network.SendFailed {
+		t.Fatalf("a new chat cut off after its message is %+v: his key could send it again", st)
+	}
+	if again, _ := r.sendTo(phoneTo(carolJID), "invented hello", "client-invented-nc1"); again != id {
+		t.Fatalf("the repeat answered %q, want the one send %q", again, id)
+	}
+	c.with(func() { c.sendErr = nil })
+	c.reconnect()
+	if st := r.settled(id); st.State != network.SendSent {
+		t.Fatalf("the send ended %+v", st)
+	}
+	for _, sm := range c.sentMessages() {
+		if sm.id != id {
+			t.Errorf("a message went under %q, want only %q", sm.id, id)
+		}
+	}
+	if left := r.w.newChats.Left(); left != network.WhatsAppNewChatsPerDay-1 {
+		t.Errorf("left %d, want one new chat counted", left)
+	}
+	if n := len(c.checksMade()); n != 1 {
+		t.Errorf("IsOnWhatsApp was asked %d times, want once", n)
+	}
+}
+
 func TestNewChatPastTheCapAsksNothing(t *testing.T) {
 	r, trip := tripRig(t)
 	for range network.WhatsAppNewChatsPerDay {

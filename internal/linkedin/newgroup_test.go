@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -628,8 +629,10 @@ func TestALinkedInGroupNeverAskedIsFailedAtTheNextStart(t *testing.T) {
 	}
 	r.restart()
 	r.live()
-	if st := r.l.SendState("li-pending:invented-token-1"); st.State != network.SendFailed || st.Kind != wire.Refused {
-		t.Errorf("the group never asked is %+v, want failed refused", st)
+	// notConnected, never refused: Pllum reads a group's refused as
+	// LinkedIn saying no, and nothing reached LinkedIn.
+	if st := r.l.SendState("li-pending:invented-token-1"); st.State != network.SendFailed || st.Kind != wire.NotConnected {
+		t.Errorf("the group never asked is %+v, want failed notConnected", st)
 	}
 	if st := r.l.SendState("li-pending:invented-token-2"); st.State != network.SendUnknown {
 		t.Errorf("the group being asked is %+v, want unknown", st)
@@ -669,6 +672,49 @@ func TestALinkedInGroupNeverRemakesAHeldChat(t *testing.T) {
 	}
 	if _, ok, _ := r.l.GroupWith(context.Background(), group(bobID, carolID).Members); ok {
 		t.Errorf("groupWith found a group of Bob and Carol")
+	}
+}
+
+// M2: once LinkedIn has answered, a store that can't say what the
+// conversation it named is never makes it a group: it may be a one-to-one
+// held already. The send is unknown (it went; its lines settle it), and the
+// chat is left as it is.
+func TestALinkedInGroupAnswerTheStoreCantReadStoresNoGroup(t *testing.T) {
+	r := groupRig(t, true, true, false)
+	raw, err := store.OpenDevice(filepath.Join(r.dir, "messages.db"), testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	// An invented failure: Alice's one-to-one's history_from_ms (which a
+	// chat read scans and a chat write never touches) made unreadable while
+	// LinkedIn answers naming it, so reading the answered conversation
+	// fails and a write still would not.
+	broken := false
+	r.f.newGroupAnswer = func(_ []string, text string) (*linkedingo.MessageSentResponse, error) {
+		if _, err := raw.Exec(`UPDATE chats SET history_from_ms = 'invented' WHERE chat_id = ?`, convURN(aliceConv)); err != nil {
+			t.Error(err)
+		} else {
+			broken = true
+		}
+		return r.f.sentNow(convURN(aliceConv), linkedingo.SendMessageBody{Text: text}), nil
+	}
+	id, _, err := r.sendGroup("invented hello", "key-1", bobID, carolID)
+	if err != nil {
+		t.Fatalf("SendToGroup: %v", err)
+	}
+	st := r.sendSettled(id)
+	if !broken {
+		t.Fatal("the invented failure was not made")
+	}
+	if _, err := raw.Exec(`UPDATE chats SET history_from_ms = NULL WHERE chat_id = ?`, convURN(aliceConv)); err != nil {
+		t.Fatal(err)
+	}
+	if st.State != network.SendUnknown {
+		t.Errorf("the send is %+v, want unknown", st)
+	}
+	if c := r.chat(convURN(aliceConv)); c.Kind != "single" || len(c.Participants) != 2 {
+		t.Errorf("Alice's one-to-one is now %+v", c)
 	}
 }
 

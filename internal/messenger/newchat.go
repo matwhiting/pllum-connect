@@ -335,8 +335,13 @@ func (m *Messenger) deliverNew(id string, o store.Outgoing, req sendRequest) {
 	})
 	if err != nil {
 		switch {
-		case ran && unsure(raw):
-			m.forget(id) // it may have reached Meta: unknown, never asked again
+		case ran && (unsure(raw) || errors.Is(raw, whatsmeow.ErrNotConnected)):
+			// It may have reached Meta: unknown, never asked again. That
+			// includes whatsmeow's "not connected", which SendFBMessage also
+			// answers after the frame went out (a cut connection's
+			// retryFrame finding no socket once its reconnect wait ends), so
+			// for this first message it never proves nothing left.
+			m.forget(id)
 		case ran && notReached(raw):
 			m.fail(id, wire.NotConnected)
 		default:

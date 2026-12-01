@@ -360,7 +360,15 @@ func (l *LinkedIn) deliverGroup(base context.Context, id string, o store.Outgoin
 		_ = l.st.SetOutgoingState(Name, id, store.OutUnknown, "")
 		return
 	}
-	if c, held, err := l.st.Chat(Name, chat); err == nil && held && !groupAmong(c, req.Members) {
+	c, held, err := l.st.Chat(Name, chat)
+	if err != nil {
+		// The store can't say what the conversation is (it may be a
+		// one-to-one held already): never stored as a group. It went:
+		// unknown, settled by the chat's lines once a sync lists it.
+		_ = l.st.SetOutgoingState(Name, id, store.OutUnknown, "")
+		return
+	}
+	if held && !groupAmong(c, req.Members) {
 		// LinkedIn answered with a conversation the store holds as another
 		// chat (a one-to-one, a group with someone else in it): his line
 		// goes in it, and the chat is left as it is.

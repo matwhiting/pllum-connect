@@ -575,8 +575,9 @@ func (g *Instagram) SendState(messageID string) network.SendState {
 // forgetCutOff makes every write still sending unknown: it may have reached
 // Meta before the helper stopped, so it is never sent again. The one
 // exception is a new group whose CreateGroup was never asked (its mark is
-// kept before the ask): nothing of it reached Meta, so it fails refused,
-// and its key may make it again.
+// kept before the ask): nothing of it reached Meta, so it fails
+// notConnected (never refused, which Pllum reads as Instagram saying no),
+// keeps its counts, and its key may make it again.
 func (g *Instagram) forgetCutOff() {
 	rows, err := g.st.OutgoingSending(Name)
 	if err != nil {
@@ -584,7 +585,7 @@ func (g *Instagram) forgetCutOff() {
 	}
 	for _, o := range rows {
 		if neverAskedGroup(o) {
-			g.fail(o.ID, wire.Refused)
+			g.fail(o.ID, wire.NotConnected)
 			continue
 		}
 		_ = g.st.SetOutgoingState(Name, o.ID, store.OutUnknown, "")

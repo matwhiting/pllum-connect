@@ -309,7 +309,8 @@ func (l *LinkedIn) SendState(messageID string) network.SendState {
 // LinkedIn before the helper stopped, so it is never sent again. The one
 // exception is a new group whose NewGroupChat was never asked (its mark is
 // kept before the ask): nothing of it reached LinkedIn, so it fails
-// refused, and its key may start it again.
+// notConnected (never refused, which Pllum reads as LinkedIn saying no),
+// keeps its counts, and its key may start it again.
 func (l *LinkedIn) forgetCutOff() {
 	rows, err := l.st.OutgoingSending(Name)
 	if err != nil {
@@ -317,7 +318,7 @@ func (l *LinkedIn) forgetCutOff() {
 	}
 	for _, o := range rows {
 		if neverAskedGroup(o) {
-			l.fail(o.ID, wire.Refused)
+			l.fail(o.ID, wire.NotConnected)
 			continue
 		}
 		_ = l.st.SetOutgoingState(Name, o.ID, store.OutUnknown, "")
