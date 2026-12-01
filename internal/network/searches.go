@@ -1,6 +1,7 @@
 package network
 
 import (
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/matwhiting/pllum-connect/internal/diag"
 	"github.com/matwhiting/pllum-connect/internal/wire"
 )
 
@@ -45,6 +47,9 @@ const (
 type Searches struct {
 	Values *Values
 	Clock  Clock
+	// Dir and Name are the data folder and the network whose diagnostics
+	// file gets the day line (Noted); without them no line is written.
+	Dir, Name string
 
 	mu   sync.Mutex
 	busy bool
@@ -80,11 +85,7 @@ func (s *Searches) Take() (release func(asked bool), err error) {
 		return nil, errSearchKey
 	}
 	if left := st.left(now); !left.Until.IsZero() {
-		// A value that couldn't be read is kept as the full window it was
-		// read as, so it heals when that ends.
-		for key, v := range st.repair {
-			_ = s.Values.Keep(key, v)
-		}
+		s.keepRepair(st)
 		ms := left.Until.UnixMilli()
 		return nil, &wire.Error{Kind: wire.SearchLimit, UntilMs: &ms}
 	}
@@ -150,7 +151,9 @@ func (s *Searches) Held() bool {
 
 // Left is how many searches may still go this hour and this local day (0
 // and 0 during a hold), and when the next may when none may now. Counts
-// that can't be read from the store leave 0 and 0.
+// that can't be read from the store leave 0 and 0. A value that is there
+// but can't be read is kept as the full window it was read as (as Take
+// keeps it), so a later read doesn't start that window over.
 func (s *Searches) Left() SearchesLeft {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -159,7 +162,16 @@ func (s *Searches) Left() SearchesLeft {
 	if err != nil {
 		return SearchesLeft{}
 	}
+	s.keepRepair(st)
 	return st.left(now)
+}
+
+// keepRepair keeps each value st couldn't read as the full window it was
+// read as, so it heals when that window ends. s.mu is held.
+func (s *Searches) keepRepair(st searchState) {
+	for key, v := range st.repair {
+		_ = s.Values.Keep(key, v)
+	}
 }
 
 // searchState is what the kept values say at a time.
@@ -279,11 +291,11 @@ const (
 // CleanQuery is the query a people search sends, or false when none may
 // be sent for it: the text trimmed, each run of spaces inside it one space,
 // 2 to 64 code points, with no control character (a tab or a newline
-// included) and valid UTF-8. A phone number (only digits, spaces, "+", "-",
-// "(" and ")", with 6 or more digits) or anything with an email address in
-// it (a word with something before an "@" and a "." after it) is refused,
-// as it would hand the network a number or an address; a "@username" is
-// fine.
+// included) and valid UTF-8. A phone number (6 or more digits, and
+// nothing else but spaces, "+", "(", ")", ".", "/", dashes of any kind and
+// invisible format characters) or anything with an email address in it (a
+// word with something before an "@" and a "." after it) is refused, as it
+// would hand the network a number or an address; a "@username" is fine.
 func CleanQuery(q string) (string, bool) {
 	if !utf8.ValidString(q) {
 		return "", false
@@ -303,13 +315,18 @@ func CleanQuery(q string) (string, bool) {
 	return clean, true
 }
 
+// looksLikePhone reports whether q is a phone number however it is
+// written: 6 or more digits, once its separators (spaces, "+", "(", ")",
+// ".", "/" and dashes of any kind) and invisible format characters (a
+// direction mark, a word joiner, a soft hyphen) are passed over, and
+// nothing else.
 func looksLikePhone(q string) bool {
 	digits := 0
 	for _, r := range q {
 		switch {
 		case unicode.IsDigit(r):
 			digits++
-		case strings.ContainsRune(" +-()", r):
+		case strings.ContainsRune(" +()./", r), unicode.Is(unicode.Pd, r), unicode.Is(unicode.Cf, r):
 		default:
 			return false
 		}
@@ -324,4 +341,51 @@ func hasEmailAddress(q string) bool {
 		}
 	}
 	return false
+}
+
+// SearchOutcome is how a search that was asked ended, for the day line.
+type SearchOutcome int
+
+const (
+	SearchAnswered SearchOutcome = iota // the network answered with people, or none
+	SearchRefused                       // the network said no (a refusal or a pushback)
+	SearchUnclear                       // no answer that could be read
+)
+
+// searchSeenKey keeps the day line's counts: <YYYY-MM-DD>\n<asked>\n
+// <refused>\n<unclear>.
+const searchSeenKey = "ps.seen"
+
+// Noted counts one search that was asked, and how it ended, in the local
+// day's counts (kept in the network's values, so a restart keeps them),
+// and writes the day's totals so far to the network's diagnostics file
+// (diag.SearchLine): counts only, never a query, a name or an ID. The
+// newest line of a day is its total. A pushback counts as refused. Counts
+// that can't be read start the day over; a line that can't be written is
+// dropped (diagnostics never stop a search).
+func (s *Searches) Noted(o SearchOutcome) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Dir == "" || s.Name == "" {
+		return
+	}
+	now := s.Clock.Now()
+	day := now.Local().Format(time.DateOnly)
+	var n [3]int // asked, refused, unclear
+	if f := strings.Split(s.Values.Get(searchSeenKey), "\n"); len(f) == 4 && f[0] == day {
+		for i := range n {
+			if v, err := strconv.Atoi(f[i+1]); err == nil && v >= 0 {
+				n[i] = v
+			}
+		}
+	}
+	n[0]++
+	switch o {
+	case SearchRefused:
+		n[1]++
+	case SearchUnclear:
+		n[2]++
+	}
+	_ = s.Values.Keep(searchSeenKey, day+"\n"+strconv.Itoa(n[0])+"\n"+strconv.Itoa(n[1])+"\n"+strconv.Itoa(n[2]))
+	diag.For(s.Dir, s.Name).Line(now, fmt.Sprintf(diag.SearchLine, n[0], n[1], n[2]))
 }

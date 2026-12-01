@@ -202,11 +202,11 @@ type NewGroupSender interface {
 	SendToGroup(ctx context.Context, m Outgoing) (messageID, chatID string, err error)
 }
 
-// QueueHolder is a network whose history queue and new chats another
-// network's pushback holds too: Instagram and Messenger are both Meta's
-// (one account provider, one Mac), so a pushback on either quiets both
-// queues and both networks' new chats. Holding one this way is the
-// receiving end only: it never passes the hold on.
+// QueueHolder is a network whose history queue, new chats and people
+// searches another network's pushback holds too: Instagram and Messenger
+// are both Meta's (one account provider, one Mac), so a pushback on either
+// quiets both queues and both networks' new chats and searches. Holding one
+// this way is the receiving end only: it never passes the hold on.
 type QueueHolder interface {
 	HoldQueue(kind wire.Kind)
 }

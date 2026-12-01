@@ -238,9 +238,13 @@ func networks(st *store.Store, dir string, key [32]byte, emit network.Emit, opts
 	if opts.newChats[messenger.Name] {
 		m.WithNewChats()
 	}
-	if opts.historyQueue || opts.newChats[instagram.Name] || opts.newChats[messenger.Name] {
+	if opts.peopleSearch[instagram.Name] {
+		ig.WithPeopleSearch()
+	}
+	if opts.historyQueue || opts.newChats[instagram.Name] || opts.newChats[messenger.Name] ||
+		opts.peopleSearch[instagram.Name] || opts.peopleSearch[messenger.Name] {
 		// Both are Meta's: a pushback on either holds both queues and both
-		// networks' new chats.
+		// networks' new chats and people searches.
 		ig.HoldWith(m)
 		m.HoldWith(ig)
 	}

@@ -258,6 +258,9 @@ func TestTheMetaQueuesHoldEachOther(t *testing.T) {
 		{options{historyQueue: true}, true},
 		{options{newChats: map[string]bool{"instagram": true}}, true},
 		{options{newChats: map[string]bool{"messenger": true}}, true},
+		{options{peopleSearch: map[string]bool{"linkedin": true}}, false},
+		{options{peopleSearch: map[string]bool{"instagram": true}}, true},
+		{options{peopleSearch: map[string]bool{"messenger": true}}, true},
 	} {
 		byName := map[string]network.Network{}
 		for _, n := range networks(st, dir, key, emit, tc.opts) {
@@ -679,6 +682,38 @@ func TestPeopleSearchIsOffByDefault(t *testing.T) {
 	}
 	if stderr != 0 {
 		t.Errorf("the helper wrote %d bytes to stderr, want none", stderr)
+	}
+}
+
+// --people-search instagram reaches Instagram's search (notConnected, as
+// nothing is signed in); without it Instagram's stays unsupported.
+func TestPeopleSearchInstagramTurnsOnInstagramsSearch(t *testing.T) {
+	dir := t.TempDir()
+	var key [32]byte
+	st, err := store.Open(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	emit := network.Emit(func(map[string]any) {})
+	for _, on := range []bool{false, true} {
+		for _, n := range networks(st, dir, key, emit, options{peopleSearch: map[string]bool{"instagram": on}}) {
+			defer n.Stop()
+			ig, ok := n.(*instagram.Instagram)
+			if !ok {
+				continue
+			}
+			if err := ig.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			want := wire.Unsupported
+			if on {
+				want = wire.NotConnected
+			}
+			if _, err := ig.SearchPeople(context.Background(), "invented query"); wire.KindOf(err) != want {
+				t.Errorf("--people-search instagram %v: SearchPeople gave %v, want %s", on, err, want)
+			}
+		}
 	}
 }
 

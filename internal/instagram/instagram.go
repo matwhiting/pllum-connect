@@ -71,7 +71,9 @@ var (
 // staying connected and reading. *instameow.Client satisfies it; tests use a
 // fake. FetchThreadID is a read the sends need (Task A3). CreateGroup is its
 // one write, a new group's alone (newgroup.go): only that job calls it,
-// with --new-groups instagram, once per group.
+// with --new-groups instagram, once per group. SearchUsers is the new-message
+// picker's people search (search.go): only SearchPeople calls it, with
+// --people-search instagram, once per search he asks for.
 type igClient interface {
 	LoadIndex(ctx context.Context) (*types.PolarisViewer, *slidetypes.Mailbox, error)
 	LoadState(state json.RawMessage) error
@@ -83,6 +85,7 @@ type igClient interface {
 	PaginateMessages(ctx context.Context, req *slidetypes.PaginateMessagesRequest) (*slidetypes.PaginateMessagesResponse, error)
 	FetchThreadID(ctx context.Context, threadFBID int64) (*instameow.ThreadIGIDs, error)
 	CreateGroup(ctx context.Context, req *slidetypes.CreateGroupRequest) (*slidetypes.CreateGroupResponse, error)
+	SearchUsers(ctx context.Context, query string) (*slidetypes.SearchResponse, error)
 	GetOwnFBID() int64
 	GetCookies() *cookies.Cookies
 }
@@ -156,6 +159,9 @@ type Instagram struct {
 	// moveOnto moves a new group's send onto the group Meta made
 	// (store.SetOutgoingChat; a test's failure, in tests).
 	moveOnto func(id, chat string, request []byte) error
+	// People search (search.go), with WithPeopleSearch only: nil without,
+	// and then none is asked.
+	searches *network.Searches
 }
 
 var (

@@ -1,10 +1,13 @@
 package network
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/matwhiting/pllum-connect/internal/diag"
 	"github.com/matwhiting/pllum-connect/internal/store"
 	"github.com/matwhiting/pllum-connect/internal/testkit"
 	"github.com/matwhiting/pllum-connect/internal/wire"
@@ -261,4 +264,109 @@ func TestCleanQuery(t *testing.T) {
 			t.Errorf("CleanQuery(%q) = %q, want refused", in, got)
 		}
 	}
+}
+
+// Ruling 5: Left alone (no Take after it) keeps an unreadable count's
+// repair, so the window it leaves none for starts when it was first read,
+// and a later read doesn't start it over.
+func TestLeftAloneKeepsAnUnreadableCountsRepair(t *testing.T) {
+	start := time.Date(2026, 6, 10, 9, 0, 0, 0, time.Local)
+	for _, tc := range []struct {
+		key   string
+		heals time.Time
+	}{
+		{searchHourKey, start.Add(time.Hour)},
+		{searchDayKey, time.Date(2026, 6, 11, 0, 0, 0, 0, time.Local)},
+		{searchHoldKey, start.Add(SearchHoldFor)},
+	} {
+		st := openNewChatsStore(t)
+		clock := testkit.NewClock(start)
+		s := searchesOn(st, clock)
+		if err := s.Values.Put(tc.key, "garbled"); err != nil {
+			t.Fatal(err)
+		}
+		if l := s.Left(); !l.Until.Equal(tc.heals) {
+			t.Errorf("%s: Left = %+v, want none until %v", tc.key, l, tc.heals)
+		}
+		if v := s.Values.Get(tc.key); v == "garbled" {
+			t.Errorf("%s: Left left the unreadable value as it was", tc.key)
+		}
+		// Read again later, by a restarted helper: the window still ends
+		// where the first read put it.
+		clock.Advance(30 * time.Minute)
+		again := searchesOn(st, clock)
+		if l := again.Left(); !l.Until.Equal(tc.heals) {
+			t.Errorf("%s: 30 min on Left = %+v, want none until %v", tc.key, l, tc.heals)
+		}
+		clock.Advance(tc.heals.Sub(clock.Now()))
+		release, err := again.Take()
+		if err != nil {
+			t.Errorf("%s: at %v Take = %v, want it healed", tc.key, tc.heals, err)
+			continue
+		}
+		release(true)
+	}
+}
+
+// Ruling 5: a number written with dots, slashes, dashes of any kind or
+// invisible format characters is still a number.
+func TestCleanQueryRefusesNumbersInAnyDress(t *testing.T) {
+	for _, in := range []string{
+		"021.555.0199", "021/555/0199", "+64 21.555.0199", "021–555–0199", "021—555—0199", "021‐555‐0199",
+		"021‎555‎0199", "‪+64 21 555 0199‬", "021⁠555⁠0199", "021­5550199",
+		"(021)/555.0199", "1/2/2026",
+	} {
+		if got, ok := CleanQuery(in); ok {
+			t.Errorf("CleanQuery(%q) = %q, want refused", in, got)
+		}
+	}
+	for in, want := range map[string]string{
+		"sam.lee":       "sam.lee",
+		"12.345":        "12.345", // five digits
+		"sam/lee":       "sam/lee",
+		"sam 021.555.0": "sam 021.555.0",
+		"v1.2.3.4.5.6":  "v1.2.3.4.5.6",
+	} {
+		if got, ok := CleanQuery(in); !ok || got != want {
+			t.Errorf("CleanQuery(%q) = %q, %v; want %q", in, got, ok, want)
+		}
+	}
+}
+
+// The diagnostics day line: counts only, today's running totals after each
+// search that was asked, starting over on a new local day.
+func TestSearchesWriteTheDayLine(t *testing.T) {
+	st := openNewChatsStore(t)
+	clock := testkit.NewClock(time.Date(2026, 6, 10, 9, 0, 0, 0, time.Local))
+	dir := t.TempDir()
+	s := &Searches{Values: NewValues(st, "instagram"), Clock: clock, Dir: dir, Name: "instagram"}
+	s.Noted(SearchAnswered)
+	s.Noted(SearchRefused)
+	s.Noted(SearchUnclear)
+	// A restart keeps the day's counts.
+	s = &Searches{Values: NewValues(st, "instagram"), Clock: clock, Dir: dir, Name: "instagram"}
+	s.Noted(SearchAnswered)
+	clock.Advance(24 * time.Hour)
+	s.Noted(SearchUnclear)
+	b, err := os.ReadFile(filepath.Join(dir, "instagram", diag.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		_, text, _ := strings.Cut(line, " ")
+		got = append(got, text)
+	}
+	want := []string{
+		"people search: 1 asked, 0 refused, 0 unclear",
+		"people search: 2 asked, 1 refused, 0 unclear",
+		"people search: 3 asked, 1 refused, 1 unclear",
+		"people search: 4 asked, 1 refused, 1 unclear",
+		"people search: 1 asked, 0 refused, 1 unclear",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("the day lines are\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	// Without a folder, nothing is written and nothing breaks.
+	(&Searches{Values: NewValues(st, "messenger"), Clock: clock}).Noted(SearchAnswered)
 }

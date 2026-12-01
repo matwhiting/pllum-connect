@@ -610,7 +610,9 @@ func TestInstagramGroupNeverRenamesOrSearches(t *testing.T) {
 			t.Errorf("a new group asked %s", c.name)
 		}
 	}
-	forbidden := []string{"EditGroupTitle", "SearchUsers", "GetUserForNewDM", "AddParticipants", "RemoveParticipant", "LeaveThread"}
+	// SearchUsers is the client's for people search alone
+	// (TestOnlySearchPeopleAsksSearchUsers); a group never asks it (above).
+	forbidden := []string{"EditGroupTitle", "GetUserForNewDM", "AddParticipants", "RemoveParticipant", "LeaveThread"}
 	for _, typ := range []reflect.Type{reflect.TypeFor[igClient](), reflect.TypeFor[igWriter]()} {
 		for i := range typ.NumMethod() {
 			name := typ.Method(i).Name

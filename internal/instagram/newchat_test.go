@@ -352,7 +352,9 @@ func TestNoGroupOrSearchIsEverAsked(t *testing.T) {
 			}
 		}
 	}
-	forbidden := []string{"SearchUsers", "GetUserForNewDM", "EditGroupTitle"}
+	// The client has SearchUsers for people search alone, which only
+	// SearchPeople asks (TestOnlySearchPeopleAsksSearchUsers).
+	forbidden := []string{"GetUserForNewDM", "EditGroupTitle"}
 	for _, typ := range []reflect.Type{reflect.TypeFor[igClient](), reflect.TypeFor[igWriter]()} {
 		for i := range typ.NumMethod() {
 			name := typ.Method(i).Name
