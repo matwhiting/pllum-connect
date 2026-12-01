@@ -198,6 +198,9 @@ func networks(st *store.Store, dir string, key [32]byte, emit network.Emit, opts
 	}
 	if opts.newChats[instagram.Name] {
 		ig.WithNewChats()
+		if opts.newGroups[instagram.Name] {
+			ig.WithNewGroups() // its groups need its new chats
+		}
 	}
 	if opts.newChats[messenger.Name] {
 		m.WithNewChats()

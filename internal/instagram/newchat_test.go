@@ -139,7 +139,7 @@ func (m *fakeMeta) requestsSince(n int) []call {
 	k := 0
 	for _, c := range before {
 		switch c.name {
-		case "LoadIndex", "PaginateMailbox", "GetThread", "PaginateMessages", "FetchThreadID",
+		case "LoadIndex", "PaginateMailbox", "GetThread", "PaginateMessages", "FetchThreadID", "CreateGroup",
 			"SendMessage", "SendMedia", "SendReaction", "MarkRead", "MarkReadValidation", "MuteThread", "Upload", "Download":
 			k++
 		}
@@ -343,14 +343,16 @@ func TestNoGroupOrSearchIsEverAsked(t *testing.T) {
 	if _, _, err := h.sendTo(bobIG, "invented hello", "client-invented-1"); err != nil {
 		t.Fatal(err)
 	}
-	forbidden := []string{"CreateGroup", "SearchUsers", "GetUserForNewDM"}
+	// A new one-to-one makes no group: CreateGroup is a new group's alone
+	// (newgroup.go), and nothing can search or look a person up.
 	for _, c := range h.m.requests() {
-		for _, f := range forbidden {
+		for _, f := range []string{"CreateGroup", "SearchUsers", "GetUserForNewDM"} {
 			if c.name == f {
 				t.Errorf("asked %s", f)
 			}
 		}
 	}
+	forbidden := []string{"SearchUsers", "GetUserForNewDM", "EditGroupTitle"}
 	for _, typ := range []reflect.Type{reflect.TypeFor[igClient](), reflect.TypeFor[igWriter]()} {
 		for i := range typ.NumMethod() {
 			name := typ.Method(i).Name

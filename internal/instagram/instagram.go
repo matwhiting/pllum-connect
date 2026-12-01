@@ -69,7 +69,9 @@ var (
 
 // igClient is what the adapter uses of instameow's client: signing in,
 // staying connected and reading. *instameow.Client satisfies it; tests use a
-// fake. FetchThreadID is a read the sends need (Task A3).
+// fake. FetchThreadID is a read the sends need (Task A3). CreateGroup is its
+// one write, a new group's alone (newgroup.go): only that job calls it,
+// with --new-groups instagram, once per group.
 type igClient interface {
 	LoadIndex(ctx context.Context) (*types.PolarisViewer, *slidetypes.Mailbox, error)
 	LoadState(state json.RawMessage) error
@@ -80,6 +82,7 @@ type igClient interface {
 	GetThread(ctx context.Context, req *slidetypes.GetThreadInfoRequest) (*slidetypes.ThreadInfoResponse, error)
 	PaginateMessages(ctx context.Context, req *slidetypes.PaginateMessagesRequest) (*slidetypes.PaginateMessagesResponse, error)
 	FetchThreadID(ctx context.Context, threadFBID int64) (*instameow.ThreadIGIDs, error)
+	CreateGroup(ctx context.Context, req *slidetypes.CreateGroupRequest) (*slidetypes.CreateGroupResponse, error)
 	GetOwnFBID() int64
 	GetCookies() *cookies.Cookies
 }
@@ -147,6 +150,9 @@ type Instagram struct {
 	// repeat check to the kept send.
 	newChats *network.NewChats
 	ncmu     sync.Mutex
+	// New groups (newgroup.go), with WithNewGroups after WithNewChats only:
+	// false without, and then none is started.
+	newGroups bool
 }
 
 var (
