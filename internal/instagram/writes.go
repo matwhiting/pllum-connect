@@ -64,11 +64,13 @@ import (
 //     sleeps the context cannot cut short. Upload (below) is a one-shot
 //     copy of it instead.
 
-// igWriter is every write the adapter makes to Instagram, and nothing else:
-// a message (SendMessage), a photo or video (SendMedia after Upload), a
-// reaction (SendReaction), a read receipt when he reads (MarkRead, then
-// MarkReadValidation), and a mute (MuteThread). Never edits, unsends,
-// deletes, typing, pins, groups, blocking, message requests, push or
+// igWriter is every write the adapter makes to Instagram but one, and
+// nothing else: a message (SendMessage), a photo or video (SendMedia after
+// Upload), a reaction (SendReaction), a read receipt when he reads
+// (MarkRead, then MarkReadValidation), and a mute (MuteThread). The one
+// other is a new group's CreateGroup, which only that job asks, through
+// igClient (newgroup.go). Never edits, unsends, deletes, typing, pins,
+// renaming or changing a group, blocking, message requests, push or
 // sign-in. Upload is an adapter over GetHTTP().SendMercuryUploadRequest;
 // the rest are *instameow.Client's own.
 type igWriter interface {
@@ -132,12 +134,13 @@ func writerFor(c igClient) igWriter {
 	return nil
 }
 
-// The send mutations are asked once: the library's retries would POST the
-// same message again after a slow answer or a 5xx, and that Meta drops the
-// copy (same offline threading ID) is unproven. GraphQLDocs is a map of
-// values, so each doc is copied, flagged and stored back.
+// The send mutations, and a new group's create, are asked once: the
+// library's retries would POST the same message (or make the group) again
+// after a slow answer, a broken connection or a 5xx, and that Meta drops
+// the copy (same offline threading ID) is unproven. GraphQLDocs is a map
+// of values, so each doc is copied, flagged and stored back.
 func init() {
-	for _, name := range []string{"IGDirectTextSendMutation", "IGDirectMediaSendMutation"} {
+	for _, name := range []string{"IGDirectTextSendMutation", "IGDirectMediaSendMutation", "useCreateOpenGroupThreadOffMsysMutation"} {
 		doc := graphql.GraphQLDocs[name]
 		doc.NoRetry = true
 		graphql.GraphQLDocs[name] = doc
@@ -176,6 +179,12 @@ type sendRequest struct {
 	Emoji    string `json:"emoji,omitempty"`
 	NewChat  bool   `json:"newChat,omitempty"` // a new chat's first message (newchat.go): the row's chat is the person's FBID
 	Person   string `json:"person,omitempty"`  // a new chat's person, by Instagram ID
+	// A new group's first message (newgroup.go): the group asked for. The
+	// row's chat is newGroupPrefix until Meta has made the group.
+	Group *groupRequest `json:"group,omitempty"`
+	// A send to several people that went into their held group, as an
+	// ordinary send (newgroup.go): sendStatus names the group.
+	ToGroup bool `json:"toGroup,omitempty"`
 }
 
 // sendProgress is how far a send got, kept in the outbox row's message
@@ -184,6 +193,9 @@ type sendRequest struct {
 type sendProgress struct {
 	TextSent   bool   `json:"textSent,omitempty"`
 	TextLineID string `json:"textLineID,omitempty"`
+	// GroupAsked: a new group's CreateGroup is being (or was) asked, kept
+	// before the ask. A row with it is never asked again.
+	GroupAsked bool `json:"groupAsked,omitempty"`
 }
 
 // progressOf is a row's progress.
@@ -269,7 +281,13 @@ func (g *Instagram) writer() (int, igClient, igWriter) {
 // the client (raw is then the client's own error); when it did not, err is
 // why (the pace's block, a wait cut short, or the run ended).
 func (g *Instagram) ask(ctx context.Context, gen int, fn func(ctx context.Context) error) (ran bool, raw, err error) {
-	err = g.request(ctx, gen, func(ctx context.Context) error {
+	return g.askWhen(ctx, gen, nil, fn)
+}
+
+// askWhen is ask, asked only if may (when given) still holds once its turn
+// in the pace has come (requestWhen).
+func (g *Instagram) askWhen(ctx context.Context, gen int, may func() bool, fn func(ctx context.Context) error) (ran bool, raw, err error) {
+	err = g.requestWhen(ctx, gen, may, func(ctx context.Context) error {
 		ran = true
 		raw = fn(ctx)
 		return raw
@@ -285,9 +303,8 @@ func (g *Instagram) ask(ctx context.Context, gen int, fn func(ctx context.Contex
 // answer, a 4xx, a checkpoint, an ended session, a ban, a rate limit), or a
 // request never asked (the caller's ran is false) is safe to send again.
 func unsure(err error) bool {
-	var op *net.OpError
-	if errors.As(err, &op) && op.Op == "dial" {
-		return false // nothing reached Meta
+	if neverReached(err) {
+		return false
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
 		errors.Is(err, httpclient.ErrResponseReadFailed) || errors.Is(err, httpclient.ErrRequestFailed) {
@@ -310,6 +327,21 @@ func unsure(err error) bool {
 		return false
 	}
 	return true
+}
+
+// neverReached reports whether a failed request certainly never reached
+// Meta: the library's one try (makeRequestOnce) failed to make its
+// connection, which it answers as ErrRequestFailed around the transport's
+// url.Error around the dial's net.OpError. Anything else may have left the
+// Mac: a dial after the library's own retries (ErrMaxRetriesReached: an
+// earlier try may have gone), a proxy that would not connect, a dial error
+// in any other shape.
+func neverReached(err error) bool {
+	if !errors.Is(err, httpclient.ErrRequestFailed) || errors.Is(err, httpclient.ErrMaxRetriesReached) {
+		return false
+	}
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
 }
 
 // statusOf is the HTTP status of the library's "unexpected status" error
@@ -390,6 +422,12 @@ func (g *Instagram) threadIDs(ctx context.Context, gen int, cli igClient, chat s
 // (a text-and-file send) is the same send, and goes on with the file alone.
 // Any other failed send is done, and the key makes a new send.
 func (g *Instagram) Send(ctx context.Context, m network.Outgoing) (string, error) {
+	return g.send(ctx, m, false)
+}
+
+// send is Send; toGroup marks a send to several people that goes into
+// their held group (newgroup.go), so sendStatus names the group.
+func (g *Instagram) send(ctx context.Context, m network.Outgoing, toGroup bool) (string, error) {
 	if m.ClientID != "" {
 		if chat, ok := g.st.ChatFor(Name, m.ChatID); ok {
 			o, held, err := g.keyed(m.ClientID, chat)
@@ -414,7 +452,7 @@ func (g *Instagram) Send(ctx context.Context, m network.Outgoing) (string, error
 	if err != nil {
 		return "", err
 	}
-	req := sendRequest{Text: m.Text, Kind: "text"}
+	req := sendRequest{Text: m.Text, Kind: "text", ToGroup: toGroup}
 	if !strings.HasPrefix(m.ReplyTo, "beeper:") {
 		req.ReplyTo = m.ReplyTo // a line only Beeper's copy holds has no ID Meta knows
 	}
@@ -508,30 +546,48 @@ func (g *Instagram) resume(o store.Outgoing) (string, error) {
 
 // SendState is what became of a send: sending, sent, failed with its kind,
 // or unknown (cut off by a restart, or never held).
+//
+// A send to several people (a new group's, or one into their held group)
+// also names the group it went to, once the store holds it, in any state.
 func (g *Instagram) SendState(messageID string) network.SendState {
 	o, ok, err := g.st.Outgoing(Name, messageID)
 	if err != nil || !ok {
 		return network.SendState{State: network.SendUnknown}
 	}
+	st := network.SendState{State: network.SendSending}
 	switch o.State {
 	case store.OutSent:
-		return network.SendState{State: network.SendSent}
+		st.State = network.SendSent
 	case store.OutFailed:
-		return network.SendState{State: network.SendFailed, Kind: wire.Kind(o.Fail)}
+		st.State, st.Kind = network.SendFailed, wire.Kind(o.Fail)
 	case store.OutUnknown:
-		return network.SendState{State: network.SendUnknown}
+		st.State = network.SendUnknown
 	}
-	return network.SendState{State: network.SendSending}
+	var req sendRequest
+	if json.Unmarshal(o.Request, &req) == nil && (req.Group != nil || req.ToGroup) && !strings.HasPrefix(o.ChatID, newGroupPrefix) {
+		if held, ok := g.st.ChatFor(Name, o.ChatID); ok {
+			st.ChatID = held
+		}
+	}
+	return st
 }
 
 // forgetCutOff makes every write still sending unknown: it may have reached
-// Meta before the helper stopped, so it is never sent again.
+// Meta before the helper stopped, so it is never sent again. The one
+// exception is a new group whose CreateGroup was never asked (its mark is
+// kept before the ask): nothing of it reached Meta, so it fails
+// notConnected (never refused, which Pllum reads as Instagram saying no),
+// keeps its counts, and its key may make it again.
 func (g *Instagram) forgetCutOff() {
 	rows, err := g.st.OutgoingSending(Name)
 	if err != nil {
 		return
 	}
 	for _, o := range rows {
+		if neverAskedGroup(o) {
+			g.fail(o.ID, wire.NotConnected)
+			continue
+		}
 		_ = g.st.SetOutgoingState(Name, o.ID, store.OutUnknown, "")
 	}
 }
@@ -611,6 +667,10 @@ func (g *Instagram) deliver(id string) {
 	}
 	if req.NewChat {
 		g.deliverNew(id, o, req)
+		return
+	}
+	if req.Group != nil && strings.HasPrefix(o.ChatID, newGroupPrefix) {
+		g.deliverGroup(id, o, req)
 		return
 	}
 	ctx, cancel := g.writeCtx()

@@ -137,10 +137,25 @@ func (c *tripClient) IsOnWhatsApp(ctx context.Context, phones []string) ([]types
 	return c.inner.IsOnWhatsApp(ctx, phones)
 }
 
+func (c *tripClient) CreateGroupOnce(ctx context.Context, name string, participants []types.JID) (*types.GroupInfo, error) {
+	c.hit("CreateGroupOnce")
+	return c.inner.CreateGroupOnce(ctx, name, participants)
+}
+
 // tripRig is a paired, live adapter whose client is a tripClient.
 func tripRig(t *testing.T) (*rig, *tripClient) {
 	t.Helper()
+	return tripRigWith(t, false)
+}
+
+// tripRigWith is tripRig, starting new groups when groups is set.
+func tripRigWith(t *testing.T, groups bool) (*rig, *tripClient) {
+	t.Helper()
 	r := newRig(t, true)
+	if groups {
+		r.groups = true
+		r.w.WithNewGroups()
+	}
 	trip := &tripClient{t: t}
 	r.w.newClient = func(dev *wastore.Device) waClient {
 		fc := newFakeClient(dev)

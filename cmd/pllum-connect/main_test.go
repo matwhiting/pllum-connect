@@ -373,3 +373,259 @@ func TestUnknownNewChatsNetworkStopsTheStart(t *testing.T) {
 		t.Errorf("--new-chats whatsapp ended with %v, want exit code 2", err)
 	}
 }
+
+// Without --new-groups no network starts a group: each that could answers
+// unsupported, and the flag names none.
+func TestNewGroupsFlagIsOffByDefault(t *testing.T) {
+	dir := t.TempDir()
+	var key [32]byte
+	st, err := store.Open(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	all := map[string]bool{"instagram": true, "messenger": true, "linkedin": true}
+	tried := groupsAnswer(t, networks(st, dir, key, network.Emit(func(map[string]any) {}), options{historyQueue: true, newChats: all}),
+		func(name string) wire.Kind { return wire.Unsupported })
+	if !tried["whatsapp"] || !tried["instagram"] || !tried["linkedin"] {
+		t.Errorf("WhatsApp, Instagram and LinkedIn were not all asked: %v", tried)
+	}
+	if groups, ok := parseNewGroups("", all); !ok || len(groups) != 0 {
+		t.Errorf("no --new-groups named %v, %v; want none", groups, ok)
+	}
+	var none options
+	if len(none.newGroups) != 0 {
+		t.Errorf("the default options name groups: %v", none.newGroups)
+	}
+}
+
+// Instagram's, Messenger's and LinkedIn's groups need that network's new
+// chats too; WhatsApp's need no other flag.
+func TestNewGroupsNeedsNewChatsOnMeta(t *testing.T) {
+	for _, tc := range []struct {
+		groups, chats string
+		want          bool
+	}{
+		{"whatsapp", "", true},
+		{"instagram", "", false},
+		{"instagram", "instagram", true},
+		{"instagram", "messenger", false},
+		{"linkedin", "", false},
+		{"linkedin", "linkedin", true},
+		{"messenger", "", false},
+		{"messenger", "messenger", true},
+		{"whatsapp,instagram,linkedin", "instagram,linkedin", true},
+		{"whatsapp,instagram,linkedin", "instagram", false},
+	} {
+		chats, ok := parseNewChats(tc.chats)
+		if !ok {
+			t.Fatalf("--new-chats %q refused", tc.chats)
+		}
+		if _, ok := parseNewGroups(tc.groups, chats); ok != tc.want {
+			t.Errorf("--new-groups %q with --new-chats %q accepted %v, want %v", tc.groups, tc.chats, ok, tc.want)
+		}
+	}
+	bin := buildHelper(t)
+	err := exec.Command(bin, "--data", filepath.Join(t.TempDir(), "connect"), "--new-groups", "instagram").Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 2 {
+		t.Errorf("--new-groups instagram alone ended with %v, want exit code 2", err)
+	}
+	cmd := exec.Command(bin, "--data", filepath.Join(t.TempDir(), "connect"), "--new-groups", "instagram", "--new-chats", "instagram")
+	cmd.Stdin = strings.NewReader("")
+	var errOut bytes.Buffer
+	cmd.Stderr = &errOut
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("--new-groups instagram --new-chats instagram ended with %v, want exit 0", err)
+	}
+	if errOut.Len() != 0 {
+		t.Errorf("the helper wrote %d bytes to stderr, want none", errOut.Len())
+	}
+}
+
+func TestUnknownNewGroupsNetworkStopsTheStart(t *testing.T) {
+	all := map[string]bool{"instagram": true, "messenger": true, "linkedin": true}
+	for list, want := range map[string]bool{
+		"whatsapp": true, "whatsapp,instagram,messenger,linkedin": true, "whatsapp, linkedin": true,
+		"imessage": false, "whatsapp,email": false, "WhatsApp": false, "whatsapp,": false, ",": false,
+	} {
+		if _, ok := parseNewGroups(list, all); ok != want {
+			t.Errorf("--new-groups %q accepted %v, want %v", list, ok, want)
+		}
+	}
+	bin := buildHelper(t)
+	cmd := exec.Command(bin, "--data", filepath.Join(t.TempDir(), "connect"), "--new-groups", "whatsapp")
+	cmd.Stdin = strings.NewReader("")
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("--new-groups whatsapp ended with %v, want exit 0", err)
+	}
+	err := exec.Command(bin, "--data", filepath.Join(t.TempDir(), "connect"), "--new-groups", "imessage").Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 2 {
+		t.Errorf("--new-groups imessage ended with %v, want exit code 2", err)
+	}
+}
+
+// Messenger's new groups are not made this phase (a new Messenger group
+// would not be end-to-end encrypted): --new-groups messenger is accepted, so
+// Pllum naming it never stops the helper, and turns nothing on.
+func TestNewGroupsNeverTurnsOnMessenger(t *testing.T) {
+	chats := map[string]bool{"messenger": true}
+	groups, ok := parseNewGroups("messenger", chats)
+	if !ok {
+		t.Fatalf("--new-groups messenger with --new-chats messenger was refused")
+	}
+	if groups["messenger"] || len(groups) != 0 {
+		t.Errorf("--new-groups messenger turned on %v, want nothing", groups)
+	}
+	dir := t.TempDir()
+	var key [32]byte
+	st, err := store.Open(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	// Even handed the option directly, Messenger starts no group (it is no
+	// NewGroupSender at all), and naming it turns on no other network's.
+	nets := networks(st, dir, key, network.Emit(func(map[string]any) {}),
+		options{newChats: map[string]bool{"instagram": true, "messenger": true}, newGroups: map[string]bool{"messenger": true}})
+	for _, n := range nets {
+		if n.Name() != "messenger" {
+			continue
+		}
+		if _, ok := n.(network.NewGroupSender); ok {
+			t.Errorf("Messenger can start a group")
+		}
+		// Finding his Messenger groups needs no flag (Ruling 6).
+		if _, ok := n.(network.GroupFinder); !ok {
+			t.Errorf("Messenger can't find his groups")
+		}
+	}
+	tried := groupsAnswer(t, nets, func(name string) wire.Kind { return wire.Unsupported })
+	if !tried["whatsapp"] || !tried["instagram"] || !tried["linkedin"] {
+		t.Errorf("WhatsApp, Instagram and LinkedIn were not all asked: %v", tried)
+	}
+}
+
+// --new-groups whatsapp reaches WhatsApp: a group there is no longer
+// unsupported (it is notConnected, as nothing is signed in), and every
+// other network's still is.
+func TestNewGroupsWhatsAppTurnsOnWhatsAppOnly(t *testing.T) {
+	dir := t.TempDir()
+	var key [32]byte
+	st, err := store.Open(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	groups, ok := parseNewGroups("whatsapp", nil)
+	if !ok {
+		t.Fatalf("--new-groups whatsapp was refused")
+	}
+	tried := groupsAnswer(t, networks(st, dir, key, network.Emit(func(map[string]any) {}),
+		options{newChats: map[string]bool{"instagram": true, "messenger": true, "linkedin": true}, newGroups: groups}),
+		func(name string) wire.Kind {
+			if name == "whatsapp" {
+				return wire.NotConnected
+			}
+			return wire.Unsupported
+		})
+	if !tried["whatsapp"] || !tried["instagram"] || !tried["linkedin"] {
+		t.Errorf("WhatsApp, Instagram and LinkedIn were not all asked: %v", tried)
+	}
+}
+
+// --new-groups instagram (with --new-chats instagram) reaches Instagram: a
+// group there is no longer unsupported (it is notConnected, as nothing is
+// signed in), and every other network's still is.
+func TestNewGroupsInstagramTurnsOnInstagramOnly(t *testing.T) {
+	dir := t.TempDir()
+	var key [32]byte
+	st, err := store.Open(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	chats := map[string]bool{"instagram": true, "messenger": true, "linkedin": true}
+	groups, ok := parseNewGroups("instagram", chats)
+	if !ok {
+		t.Fatalf("--new-groups instagram with --new-chats instagram was refused")
+	}
+	tried := groupsAnswer(t, networks(st, dir, key, network.Emit(func(map[string]any) {}),
+		options{newChats: chats, newGroups: groups}),
+		func(name string) wire.Kind {
+			if name == "instagram" {
+				return wire.NotConnected
+			}
+			return wire.Unsupported
+		})
+	if !tried["whatsapp"] || !tried["instagram"] || !tried["linkedin"] {
+		t.Errorf("WhatsApp, Instagram and LinkedIn were not all asked: %v", tried)
+	}
+}
+
+// --new-groups linkedin (with --new-chats linkedin) reaches LinkedIn: a
+// group there is no longer unsupported (it is notConnected, as nothing is
+// signed in), and every other network's still is. Handed the option
+// without its new chats, LinkedIn starts none.
+func TestNewGroupsLinkedInTurnsOnLinkedInOnly(t *testing.T) {
+	dir := t.TempDir()
+	var key [32]byte
+	st, err := store.Open(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	chats := map[string]bool{"instagram": true, "messenger": true, "linkedin": true}
+	groups, ok := parseNewGroups("linkedin", chats)
+	if !ok || !groups["linkedin"] || len(groups) != 1 {
+		t.Fatalf("--new-groups linkedin with --new-chats linkedin gave %v, %v", groups, ok)
+	}
+	tried := groupsAnswer(t, networks(st, dir, key, network.Emit(func(map[string]any) {}),
+		options{newChats: chats, newGroups: groups}),
+		func(name string) wire.Kind {
+			if name == "linkedin" {
+				return wire.NotConnected
+			}
+			return wire.Unsupported
+		})
+	if !tried["linkedin"] {
+		t.Errorf("LinkedIn was not asked: %v", tried)
+	}
+	tried = groupsAnswer(t, networks(st, dir, key, network.Emit(func(map[string]any) {}),
+		options{newChats: map[string]bool{"instagram": true}, newGroups: map[string]bool{"linkedin": true}}),
+		func(name string) wire.Kind { return wire.Unsupported })
+	if !tried["linkedin"] {
+		t.Errorf("LinkedIn was not asked: %v", tried)
+	}
+}
+
+// groupsAnswer asks each network that can start groups for one, with two
+// invented people as that network names them, and checks the kind of its
+// answer; it gives the networks asked. Each network is stopped after.
+func groupsAnswer(t *testing.T, nets []network.Network, want func(name string) wire.Kind) map[string]bool {
+	t.Helper()
+	tried := map[string]bool{}
+	for _, n := range nets {
+		defer n.Stop()
+		ng, ok := n.(network.NewGroupSender)
+		if !ok {
+			continue // no way to start one at all
+		}
+		// Only WhatsApp's groups take a name. LinkedIn's members are member IDs.
+		g := &network.NewGroup{Members: []network.Recipient{{UserID: "2000011"}, {UserID: "2000022"}}}
+		switch n.Name() {
+		case "whatsapp":
+			g.Name = "Invented Name"
+			g.Members = []network.Recipient{{Phone: "+10000000001"}, {Phone: "+10000000002"}}
+		case "linkedin":
+			g.Members = []network.Recipient{{UserID: "ACoAAInventedOne0001"}, {UserID: "ACoAAInventedTwo0001"}}
+		}
+		tried[n.Name()] = true
+		_, _, err := ng.SendToGroup(context.Background(), network.Outgoing{Group: g, Text: "invented hello", ClientID: "client-invented-1"})
+		if k := wire.KindOf(err); k != want(n.Name()) {
+			t.Errorf("%s: a group gave %v, want %s", n.Name(), err, want(n.Name()))
+		}
+	}
+	return tried
+}

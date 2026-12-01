@@ -476,13 +476,25 @@ func TestARefusedMessengerNewChatHoldsNewChats(t *testing.T) {
 	}
 }
 
+// A first message that may have reached Meta is unknown, never sent
+// again. That includes whatsmeow's "not connected": SendFBMessage answers
+// it after the frame went out too (sendfb.go: a cut connection's
+// retryFrame, request.go, finding no socket once its reconnect wait ends),
+// so it never proves the message stayed on the Mac (the C1 follow-up of
+// the phase 4 review).
 func TestMessengerNewChatIsAskedOnce(t *testing.T) {
+	for _, sendErr := range []error{whatsmeow.ErrMessageTimedOut, whatsmeow.ErrNotConnected} {
+		t.Run(sendErr.Error(), func(t *testing.T) { newChatAskedOnce(t, sendErr) })
+	}
+}
+
+func newChatAskedOnce(t *testing.T, sendErr error) {
 	dir := t.TempDir() + "/connect"
 	f := newFakeMeta()
 	withMembers(f, frankFBID)
 	h := newHarnessOver(t, dir, f, withNewChats)
 	h.signIn(t)
-	f.setErr("SendFBMessage", whatsmeow.ErrMessageTimedOut)
+	f.setErr("SendFBMessage", sendErr)
 	id, _, err := h.sendTo(t, frankFBID, canary+" hello", "key-1")
 	if err != nil {
 		t.Fatalf("SendTo: %v", err)

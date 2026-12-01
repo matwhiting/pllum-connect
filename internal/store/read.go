@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -603,4 +604,160 @@ func (s *Store) OneToOneWith(network, id string) (chatID string, ok bool, err er
 		return "", false, dbErr(err)
 	}
 	return chatID, true, nil
+}
+
+// GroupWith is the newest group the network holds with exactly these people
+// and him: a placed, writable chat of kind group whose participants other
+// than him are exactly the members. A member is the IDs one person may be
+// held under (WhatsApp: their number's JID and the LID it maps to), so the
+// rows a group holds for one person under two of their IDs (a LID and a
+// number) are that one person. Every participant must be held under one of
+// a member's IDs, and every member must be a different participant (or
+// several of their own rows): no member is missing, none stands for
+// another, and nobody else is in the group. Callers must give each member
+// only IDs of that one person: two people's IDs in one member's set would
+// let a group of both stand for one member. ok is false when there is none.
+// Nothing is capped: a held group of any size with exactly these people is
+// found.
+func (s *Store) GroupWith(network string, members [][]string) (chatID string, ok bool, err error) {
+	if err := s.ready(); err != nil {
+		return "", false, err
+	}
+	if network == "" || len(members) == 0 {
+		return "", false, errBadRequest
+	}
+	ids := 0
+	for _, m := range members {
+		if len(m) == 0 || slices.Contains(m, "") {
+			return "", false, errBadRequest
+		}
+		ids += len(m)
+	}
+	// The candidates: groups with at least one row for each member and no
+	// more rows than the members have IDs, holding the first member under
+	// one of its IDs, newest first.
+	first := members[0]
+	args := []any{len(members), ids, network}
+	in := make([]string, len(first))
+	for i, id := range first {
+		args = append(args, id)
+		in[i] = "?" + strconv.Itoa(4+i)
+	}
+	rows, err := s.db.Query(`SELECT c.chat_id FROM chats c
+			WHERE c.network = ?3 AND c.kind = 'group' AND c.placed = 1 AND c.read_only = 0
+				AND (SELECT count(*) FROM participants q WHERE q.network = c.network AND q.chat_id = c.chat_id
+					AND NOT q.is_self) BETWEEN ?1 AND ?2
+				AND EXISTS (SELECT 1 FROM participants p WHERE p.network = c.network AND p.chat_id = c.chat_id
+					AND NOT p.is_self AND p.participant_id IN (`+strings.Join(in, ", ")+`))
+			ORDER BY c.last_activity_ms DESC, c.rid DESC`, args...)
+	if err != nil {
+		return "", false, dbErr(err)
+	}
+	var candidates []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return "", false, dbErr(err)
+		}
+		candidates = append(candidates, id)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return "", false, dbErr(err)
+	}
+	for _, chat := range candidates {
+		others, err := s.others(network, chat)
+		if err != nil {
+			return "", false, dbErr(err)
+		}
+		if matchesExactly(others, members) {
+			return chat, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// others are the IDs of a chat's participants other than him, all of them.
+func (s *Store) others(network, chat string) ([]string, error) {
+	rows, err := s.db.Query(`SELECT participant_id FROM participants
+			WHERE network = ? AND chat_id = ? AND NOT is_self`, network, chat)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// matchesExactly reports whether the participants are exactly the
+// members. Each participant must be held by at least one member. The rows
+// only one member holds are that member's person, however many there are
+// (one person held as a LID and as a number), and count once. Then every
+// person must be paired with a different member who holds them, every
+// member used once: a perfect matching, found by augmenting paths (Kuhn's
+// algorithm), so one member's IDs never stand for two people, and an ID two
+// members share stands for one of them.
+func matchesExactly(participants []string, members [][]string) bool {
+	holds := make([]map[string]bool, len(members))
+	for i, ids := range members {
+		holds[i] = make(map[string]bool, len(ids))
+		for _, id := range ids {
+			holds[i][id] = true
+		}
+	}
+	var people [][]int // each person: the members who hold them
+	own := make([]bool, len(members))
+	for _, p := range participants {
+		var by []int
+		for m := range members {
+			if holds[m][p] {
+				by = append(by, m)
+			}
+		}
+		switch {
+		case len(by) == 0:
+			return false // someone no member names
+		case len(by) == 1 && own[by[0]]:
+			continue // another of that member's own rows: the same person
+		case len(by) == 1:
+			own[by[0]] = true
+		}
+		people = append(people, by)
+	}
+	if len(people) != len(members) {
+		return false
+	}
+	owner := make([]int, len(members)) // the person each member is paired with, or -1
+	for i := range owner {
+		owner[i] = -1
+	}
+	var pair func(p int, tried []bool) bool
+	pair = func(p int, tried []bool) bool {
+		for _, m := range people[p] {
+			if tried[m] {
+				continue
+			}
+			tried[m] = true
+			if owner[m] < 0 || pair(owner[m], tried) {
+				owner[m] = p
+				return true
+			}
+		}
+		return false
+	}
+	for p := range people {
+		if !pair(p, make([]bool, len(members))) {
+			return false
+		}
+	}
+	return true
 }

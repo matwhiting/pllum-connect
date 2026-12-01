@@ -99,3 +99,37 @@ Every change, and nothing else:
   request; missing parts ask nothing.
 - Drop it when the library's `NewChat` takes the first message and the
   origin token and can send without retrying.
+
+## 5. A new group carries his message, to 2 to 10 people, once (2026-12-02)
+
+- `pkg/linkedingo/messages.go` gains
+  `func (c *Client) NewGroupChat(ctx context.Context, participants []URN, text string, originToken string) (*MessageSentResponse, error)`.
+  It is change 4's `NewChat` request for several people: one POST to the
+  messaging API's `createMessage`, with `text` as the first message, under
+  the caller's `originToken`, every participant in `hostRecipientUrns` (each
+  as its profile URN, `AsFsdProfile`), the same mailbox, headers and
+  `dedupeByClientGeneratedToken: false`, no conversation title, and
+  `.WithoutRetry()` (change 2). With fewer than 2 or more than 10
+  participants, an empty one, the same person twice, or no text or origin
+  token it asks nothing and returns `ErrNewChatRequest`.
+- Why: the library starts a conversation only through its `NewChat`, which
+  took one person; a group of several needs every person in
+  `hostRecipientUrns` of the one request, so the group never exists
+  without his message (one request, not a create and then a send).
+  Without `WithoutRetry` the request would go through `DoRaw`'s retry loop,
+  so one new group could reach LinkedIn up to six times. Nothing else
+  re-sends it: the library's `http.Client` follows no redirect
+  (`checkHTTPRedirect` answers `http.ErrUseLastResponse`), and Go's
+  transport re-sends a POST only when none of it was written (HTTP/1) or
+  the server said it never processed it (HTTP/2). Pllum Connect asks it
+  once, ever, only with `--new-groups linkedin` (and `--new-chats
+  linkedin`), at most one a local day.
+- Test: `pkg/linkedingo/messages_group_pllum_test.go` (fake
+  round-trippers; no request leaves the machine): the body holds every
+  person, his text and the caller's origin token, no title, never "New
+  chat"; it is `NewChat`'s request otherwise; a 502, 503, 504 or a network
+  error is one request; 1 or 11 people, an empty or repeated one, no text
+  or no token ask nothing; and a 307 or 308 answering it, `NewChat` or
+  `SendMessage` is one request, never followed.
+- Drop it when the library starts groups with a first message and the
+  origin token and can send without retrying.

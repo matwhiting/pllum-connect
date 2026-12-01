@@ -135,6 +135,10 @@ type fakeLinkedIn struct {
 	// answers them (otherwise his message in conversation 9001).
 	newChats      []newChat
 	newChatAnswer func(participant, text string) (*linkedingo.MessageSentResponse, error)
+	// newGroups are the NewGroupChat calls' arguments; newGroupAnswer, when
+	// set, answers them (otherwise his message in conversation 9002).
+	newGroups      []newGroupCall
+	newGroupAnswer func(participants []string, text string) (*linkedingo.MessageSentResponse, error)
 	// download, when set, answers DownloadHTTP; otherwise an empty 200.
 	download func(url string) (*http.Response, error)
 }
@@ -514,6 +518,32 @@ func (c *fakeClient) NewChat(ctx context.Context, participant linkedingo.URN, te
 	return c.f.sentNow(convURN(9001), linkedingo.SendMessageBody{Text: text}), nil
 }
 
+// newGroupCall is one NewGroupChat call's arguments.
+type newGroupCall struct {
+	participants []string
+	text, token  string
+}
+
+func (c *fakeClient) NewGroupChat(ctx context.Context, participants []linkedingo.URN, text, token string) (*linkedingo.MessageSentResponse, error) {
+	c.f.enter()
+	defer c.f.leave()
+	ps := make([]string, len(participants))
+	for i, p := range participants {
+		ps[i] = p.String()
+	}
+	c.f.mu.Lock()
+	c.f.newGroups = append(c.f.newGroups, newGroupCall{participants: ps, text: text, token: token})
+	answer := c.f.newGroupAnswer
+	c.f.mu.Unlock()
+	if err := c.f.record(c, "NewGroupChat", strings.Join(ps, ",")); err != nil {
+		return nil, err
+	}
+	if answer != nil {
+		return answer(ps, text)
+	}
+	return c.f.sentNow(convURN(9002), linkedingo.SendMessageBody{Text: text}), nil
+}
+
 func (c *fakeClient) UploadMedia(ctx context.Context, t linkedingo.MediaUploadType, filename, contentType string, size int, r io.Reader) (linkedingo.URN, error) {
 	data, _ := io.ReadAll(r)
 	c.f.mu.Lock()
@@ -601,8 +631,10 @@ type rig struct {
 	queue   bool
 	qc      *queueClock
 	queueOn atomic.Bool
-	// newChats makes each network with new chats (--new-chats linkedin).
-	newChats bool
+	// newChats makes each network with new chats (--new-chats linkedin),
+	// and newGroups with new groups (--new-groups linkedin).
+	newChats  bool
+	newGroups bool
 }
 
 func newRig(t *testing.T) *rig {
@@ -627,7 +659,7 @@ func (r *rig) restart() {
 		r.l.Stop()
 	}
 	r.ev = &events{}
-	r.l = New(r.st, r.dir, testKey, r.ev.Emit, Options{NewClient: r.f.newClient, Clock: r.clock, HistoryQueue: r.queue, NewChats: r.newChats})
+	r.l = New(r.st, r.dir, testKey, r.ev.Emit, Options{NewClient: r.f.newClient, Clock: r.clock, HistoryQueue: r.queue, NewChats: r.newChats, NewGroups: r.newGroups})
 	if r.queue {
 		r.qc = &queueClock{fakeClock: r.clock}
 		r.l.bq.Clock = r.qc

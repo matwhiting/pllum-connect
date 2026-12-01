@@ -176,3 +176,24 @@ func chatIn(t *testing.T, s *Store, network, id string) Chat {
 	}
 	return c
 }
+
+func TestASendMovesToTheChatItWasFor(t *testing.T) {
+	s := openTest(t)
+	const group = "120000000000000101@g.us"
+	if err := s.PutOutgoing(net, Outgoing{ID: "made-2", ChatID: "newgroup:made-2", Kind: "message", Client: "client-invented",
+		MadeMs: base, Request: []byte(`{"text":"invented"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetOutgoingChat(net, "made-2", group, []byte(`{"text":"invented","n":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	o, ok, err := s.OutgoingClient(net, "client-invented")
+	if err != nil || !ok || o.ID != "made-2" || o.ChatID != group || string(o.Request) != `{"text":"invented","n":1}` || o.State != OutSending {
+		t.Fatalf("OutgoingClient = %+v, %v, %v; want the send moved to the group", o, ok, err)
+	}
+	for _, bad := range []struct{ id, chat, req string }{{"", group, "x"}, {"made-2", "", "x"}, {"made-2", group, ""}, {"made-2", "unplaced:x", "x"}} {
+		if err := s.SetOutgoingChat(net, bad.id, bad.chat, []byte(bad.req)); err == nil {
+			t.Errorf("SetOutgoingChat(%q, %q, %q) took it", bad.id, bad.chat, bad.req)
+		}
+	}
+}

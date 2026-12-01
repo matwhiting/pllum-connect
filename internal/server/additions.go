@@ -33,6 +33,8 @@ func (s *server) ownMethod(name string) (handler, bool) {
 		return contacts, true
 	case "chatWith":
 		return chatWith, true
+	case "groupWith":
+		return groupWith, true
 	case "gateCounts":
 		// hidden: it exists only when the helper is started with --gate
 		if s.deps.Gate {
@@ -74,6 +76,14 @@ func (s *server) sendStatus(ctx context.Context, n network.Network, params json.
 	r["state"] = st.State
 	if st.Kind != "" {
 		r["kind"] = wire.KindOf(&wire.Error{Kind: st.Kind})
+	}
+	// A send by address names the chat it went to once stored, and a new
+	// group how many members the network would not add; each only when set.
+	if st.ChatID != "" {
+		r["chatID"] = st.ChatID
+	}
+	if st.NotAdded > 0 {
+		r["notAdded"] = st.NotAdded
 	}
 	if st.State == network.SendSent {
 		// lineID is optional, so a store that cannot say just leaves it out.
@@ -210,11 +220,57 @@ func restoreHistory(ctx context.Context, n network.Network, params json.RawMessa
 	return wire.Empty, eh.RestoreHistory(ctx, []byte(*p.PIN))
 }
 
-// recipient is a person by one exact address, as `chatWith` and `send`'s
-// `to` give it.
+// recipient is a person by one exact address, as `chatWith`, `send`'s `to`
+// and a group's members give it.
 type recipient struct {
 	Phone  string `json:"phone"`
 	UserID string `json:"userID"`
+}
+
+func (r recipient) network() network.Recipient {
+	return network.Recipient{Phone: r.Phone, UserID: r.UserID}
+}
+
+// maxGroupWithMembers is the most members `groupWith` takes: a bound on one
+// store read, far above any group Pllum starts (finding a held group is not
+// otherwise capped).
+const maxGroupWithMembers = 256
+
+// groupWith answers the group the store holds with exactly these people and
+// him, or null; read from the store alone, so nothing goes to the network,
+// and needing no flag. Members are 2 or more, each one exact address, no two
+// the same.
+func groupWith(ctx context.Context, n network.Network, params json.RawMessage) (any, error) {
+	var p struct {
+		Members []recipient `json:"members"`
+	}
+	if err := decode(params, &p); err != nil {
+		return nil, err
+	}
+	if len(p.Members) < 2 || len(p.Members) > maxGroupWithMembers {
+		return nil, badRequest
+	}
+	members := make([]network.Recipient, len(p.Members))
+	seen := make(map[network.Recipient]bool, len(p.Members))
+	for i, m := range p.Members {
+		members[i] = m.network()
+		if !members[i].Valid() || seen[members[i]] {
+			return nil, badRequest
+		}
+		seen[members[i]] = true
+	}
+	gf, ok := n.(network.GroupFinder)
+	if !ok {
+		return nil, unsupported
+	}
+	chat, found, err := gf.GroupWith(ctx, members)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		chat = ""
+	}
+	return map[string]any{"chatID": nullIfEmpty(chat)}, nil
 }
 
 // nullIfEmpty is s, or null when it is empty.

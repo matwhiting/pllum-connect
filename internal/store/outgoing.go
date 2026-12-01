@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"strings"
 )
 
 // The outbox's states.
@@ -71,6 +72,23 @@ func (s *Store) SetOutgoingMessage(network, id string, message []byte) error {
 	}
 	return s.write(func(tx *sql.Tx) error {
 		_, err := tx.Exec(`UPDATE outgoing SET message = ? WHERE network = ? AND msg_id = ?`, message, network, id)
+		return err
+	})
+}
+
+// SetOutgoingChat moves a write to the chat it turned out to be for (a new
+// group's send, once the network has made the group), with its request as
+// it now is, in one write.
+func (s *Store) SetOutgoingChat(network, id, chatID string, request []byte) error {
+	if network == "" || id == "" || chatID == "" || len(request) == 0 || strings.HasPrefix(chatID, unplacedPrefix) {
+		return errBadRequest
+	}
+	return s.write(func(tx *sql.Tx) error {
+		chat, err := resolve(tx, network, chatID)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(`UPDATE outgoing SET chat_id = ?, request = ? WHERE network = ? AND msg_id = ?`, chat, request, network, id)
 		return err
 	})
 }

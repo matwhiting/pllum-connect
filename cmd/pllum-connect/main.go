@@ -57,10 +57,17 @@ func run(args []string) int {
 	// --new-chats lets the networks it names start a one-to-one with his
 	// first message: off for each unless named.
 	newChatsList := flags.String("new-chats", "", "the networks that may start new chats: instagram, messenger, linkedin")
+	// --new-groups lets the networks it names start a group with his first
+	// message: off for each unless named.
+	newGroupsList := flags.String("new-groups", "", "the networks that may start new groups: whatsapp, instagram, messenger, linkedin")
 	if err := flags.Parse(args); err != nil || *data == "" || flags.NArg() != 0 {
 		return exitUsage
 	}
 	newChats, ok := parseNewChats(*newChatsList)
+	if !ok {
+		return exitUsage
+	}
+	newGroups, ok := parseNewGroups(*newGroupsList, newChats)
 	if !ok {
 		return exitUsage
 	}
@@ -96,7 +103,7 @@ func run(args []string) int {
 			return store.Open(dir, key)
 		},
 		Networks: func(st *store.Store, dir string, key [32]byte, emit network.Emit) []network.Network {
-			return networks(st, dir, key, emit, options{gate: *gate, historyQueue: *historyQueue, newChats: newChats})
+			return networks(st, dir, key, emit, options{gate: *gate, historyQueue: *historyQueue, newChats: newChats, newGroups: newGroups})
 		},
 		Gate: *gate,
 	}
@@ -111,6 +118,9 @@ type options struct {
 	gate         bool            // --gate: Messenger's gate
 	historyQueue bool            // --history-queue: Instagram's, Messenger's and LinkedIn's history queue
 	newChats     map[string]bool // --new-chats: the networks that may start a new chat
+	// newGroups (--new-groups) are the networks that may start a new group;
+	// each network reads its own name here and turns its groups on.
+	newGroups map[string]bool
 }
 
 // newChatNetworks are the networks --new-chats may name. WhatsApp's new
@@ -135,10 +145,45 @@ func parseNewChats(list string) (map[string]bool, bool) {
 	return out, true
 }
 
+// newGroupNetworks are the networks --new-groups may name. Each but
+// WhatsApp needs the same name in --new-chats (its one-to-ones first).
+var newGroupNetworks = map[string]bool{whatsapp.Name: true, instagram.Name: true, messenger.Name: true, linkedin.Name: true}
+
+// noNewGroups are the networks --new-groups may name that never start a
+// group in this build. Messenger's would not be end-to-end encrypted (the
+// library makes only an unencrypted Messenger group, and every new Messenger
+// chat is encrypted from its first message), so the name is accepted, and
+// checked like the others, but turns nothing on: Pllum naming it never stops
+// the helper, and a Messenger group stays unsupported. Finding his existing
+// Messenger groups needs no flag and is unaffected.
+var noNewGroups = map[string]bool{messenger.Name: true}
+
+// parseNewGroups reads --new-groups, a comma list of newGroupNetworks
+// (spaces around a name allowed); ok is false for any other name, an empty
+// one in a list, or a network other than WhatsApp that newChats does not
+// name. The answer leaves out noNewGroups.
+func parseNewGroups(list string, newChats map[string]bool) (map[string]bool, bool) {
+	out := map[string]bool{}
+	if list == "" {
+		return out, true
+	}
+	for _, name := range strings.Split(list, ",") {
+		name = strings.TrimSpace(name)
+		if !newGroupNetworks[name] || (name != whatsapp.Name && !newChats[name]) {
+			return nil, false
+		}
+		if !noNewGroups[name] {
+			out[name] = true
+		}
+	}
+	return out, true
+}
+
 // networks are the networks the helper runs. opts.gate is --gate;
 // opts.historyQueue (--history-queue) gives Instagram, Messenger and
 // LinkedIn their background history queue, which none runs without it;
-// opts.newChats (--new-chats) lets each network it names start new chats.
+// opts.newChats (--new-chats) lets each network it names start new chats,
+// and opts.newGroups (--new-groups) new groups.
 func networks(st *store.Store, dir string, key [32]byte, emit network.Emit, opts options) []network.Network {
 	// One media folder, counted once, for every network.
 	media := mediacache.New(dir, key)
@@ -153,6 +198,9 @@ func networks(st *store.Store, dir string, key [32]byte, emit network.Emit, opts
 	}
 	if opts.newChats[instagram.Name] {
 		ig.WithNewChats()
+		if opts.newGroups[instagram.Name] {
+			ig.WithNewGroups() // its groups need its new chats
+		}
 	}
 	if opts.newChats[messenger.Name] {
 		m.WithNewChats()
@@ -163,11 +211,17 @@ func networks(st *store.Store, dir string, key [32]byte, emit network.Emit, opts
 		ig.HoldWith(m)
 		m.HoldWith(ig)
 	}
+	wa := whatsapp.New(st, dir, key, emit.For(whatsapp.Name)).WithMedia(media)
+	if opts.newGroups[whatsapp.Name] {
+		wa.WithNewGroups()
+	}
 	return []network.Network{
-		whatsapp.New(st, dir, key, emit.For(whatsapp.Name)).WithMedia(media),
+		wa,
 		ig,
 		m,
-		linkedin.New(st, dir, key, emit.For(linkedin.Name), linkedin.Options{Media: media, HistoryQueue: opts.historyQueue, NewChats: opts.newChats[linkedin.Name]}),
+		// Its groups need its new chats (Options.NewGroups alone turns nothing on).
+		linkedin.New(st, dir, key, emit.For(linkedin.Name), linkedin.Options{Media: media, HistoryQueue: opts.historyQueue,
+			NewChats: opts.newChats[linkedin.Name], NewGroups: opts.newGroups[linkedin.Name]}),
 	}
 }
 

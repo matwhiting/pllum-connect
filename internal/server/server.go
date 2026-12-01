@@ -13,6 +13,7 @@ import (
 	"io"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -582,20 +583,47 @@ var methods = map[string]handler{
 	},
 	"send": func(ctx context.Context, n network.Network, params json.RawMessage) (any, error) {
 		var p struct {
-			ChatID   string     `json:"chatID"`
-			To       *recipient `json:"to"`
-			Text     string     `json:"text"`
-			ReplyTo  string     `json:"replyTo"`
-			File     string     `json:"file"`
-			FileName string     `json:"fileName"`
-			ClientID string     `json:"clientID"`
+			ChatID string     `json:"chatID"`
+			To     *recipient `json:"to"`
+			Group  *struct {
+				Members []recipient `json:"members"`
+				Name    string      `json:"name"`
+			} `json:"group"`
+			Text     string `json:"text"`
+			ReplyTo  string `json:"replyTo"`
+			File     string `json:"file"`
+			FileName string `json:"fileName"`
+			ClientID string `json:"clientID"`
 		}
 		if err := decode(params, &p); err != nil {
 			return nil, err
 		}
+		if p.Group != nil {
+			// To several people: into their group, or a new one. Text only,
+			// and never empty: a group is not made without his message. The
+			// caller's key is required, so an answer lost and asked again
+			// can never make a second group.
+			g := network.NewGroup{Name: p.Group.Name}
+			for _, m := range p.Group.Members {
+				g.Members = append(g.Members, m.network())
+			}
+			if p.ChatID != "" || p.To != nil || !g.Valid() || strings.TrimSpace(p.Text) == "" || p.ClientID == "" ||
+				p.File != "" || p.ReplyTo != "" {
+				return nil, badRequest
+			}
+			ng, ok := n.(network.NewGroupSender)
+			if !ok {
+				return nil, unsupported
+			}
+			id, chat, err := ng.SendToGroup(ctx, network.Outgoing{Group: &g, Text: p.Text, ClientID: p.ClientID})
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"messageID": id, "chatID": nullIfEmpty(chat)}, nil
+		}
 		if p.To != nil {
 			// To a person by address: into their chat, or a new one.
-			to := network.Recipient{Phone: p.To.Phone, UserID: p.To.UserID}
+			to := p.To.network()
 			if p.ChatID != "" || !to.Valid() || p.File != "" || p.ReplyTo != "" {
 				return nil, badRequest
 			}

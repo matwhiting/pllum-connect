@@ -81,11 +81,13 @@ const (
 	LoginSession = "session"
 )
 
-// Outgoing is one `send`: to a held chat (ChatID), or to a person by their
-// address on the network (To), which may start a new one-to-one.
+// Outgoing is one `send`: to a held chat (ChatID), to a person by their
+// address on the network (To), which may start a new one-to-one, or to
+// several people (Group), which may start a new group. Exactly one is set.
 type Outgoing struct {
 	ChatID   string
 	To       *Recipient
+	Group    *NewGroup
 	Text     string
 	ReplyTo  string // a message ID, or empty
 	File     string // an absolute path, or empty
@@ -97,10 +99,14 @@ type Outgoing struct {
 }
 
 // SendState is what `sendStatus` answers. Kind is set only when State is
-// SendFailed.
+// SendFailed. ChatID is the chat a send by address (To or Group) went to,
+// once the store holds it, and NotAdded how many of a new group's members
+// the network would not add; each is left out of the answer when unset.
 type SendState struct {
-	State string
-	Kind  wire.Kind
+	State    string
+	Kind     wire.Kind
+	ChatID   string
+	NotAdded int
 }
 
 // The send states of protocol 1.
@@ -175,6 +181,24 @@ type ChatFinder interface {
 // went to, empty when there is none (the address is not on the network).
 type NewChatSender interface {
 	SendTo(ctx context.Context, m Outgoing) (messageID, chatID string, err error)
+}
+
+// GroupFinder is a network that can say, from its store alone, which held
+// group is with exactly these people and him: a writable group chat whose
+// members other than him are exactly members, each by any ID the network
+// may hold them under, the newest if several. It asks the network nothing,
+// and needs no flag. ok is false when no such group is held.
+type GroupFinder interface {
+	GroupWith(ctx context.Context, members []Recipient) (chatID string, ok bool, err error)
+}
+
+// NewGroupSender is a network that sends to several people (m.Group set,
+// m.ChatID and m.To empty): into the group held with exactly them, else as
+// a new group, counted against the network's daily caps (NewChats.TakeGroup)
+// and only when --new-groups names the network (else unsupported). chatID
+// is the group it went to, empty until the store holds it.
+type NewGroupSender interface {
+	SendToGroup(ctx context.Context, m Outgoing) (messageID, chatID string, err error)
 }
 
 // QueueHolder is a network whose history queue and new chats another

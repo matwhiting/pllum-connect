@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -103,9 +104,13 @@ type fakeMeta struct {
 	// Download by URL; olderThan is the OlderThanMessageID of each
 	// PaginateMessages.
 	threadIDs func(key int64) (*instameow.ThreadIGIDs, error)
-	errs      map[string]error
-	files     map[string]fakeFile
-	olderThan []string
+	// createGroup answers CreateGroup (nil: a new group, its ID
+	// madeGroupChat(n) for the n-th asked, named in both of the answer's
+	// places).
+	createGroup func(req *slidetypes.CreateGroupRequest) (*slidetypes.CreateGroupResponse, error)
+	errs        map[string]error
+	files       map[string]fakeFile
+	olderThan   []string
 
 	// hook, when set, runs inside every call once it is recorded (outside
 	// the fake's lock): a test can hold a request in flight with it.
@@ -169,7 +174,7 @@ func (m *fakeMeta) requests() []call {
 	var out []call
 	for _, c := range m.calls {
 		switch c.name {
-		case "LoadIndex", "PaginateMailbox", "GetThread", "PaginateMessages", "FetchThreadID",
+		case "LoadIndex", "PaginateMailbox", "GetThread", "PaginateMessages", "FetchThreadID", "CreateGroup",
 			"SendMessage", "SendMedia", "SendReaction", "MarkRead", "MarkReadValidation", "MuteThread", "Upload", "Download":
 			out = append(out, c)
 		}
@@ -354,6 +359,27 @@ func (c *fakeIG) FetchThreadID(ctx context.Context, threadFBID int64) (*instameo
 		return &instameow.ThreadIGIDs{ShortID: groupChat, LongID: groupLong}, nil
 	}
 	return nil, instameow.ErrThreadNotFound
+}
+
+// madeGroupChat is the invented ID of the n-th group the fake Meta makes
+// (from 1): its thread key, which for a group is also its IG chat ID.
+func madeGroupChat(n int) string { return fmt.Sprint(int64(7700000000000100) + int64(n)) }
+
+func (c *fakeIG) CreateGroup(ctx context.Context, req *slidetypes.CreateGroupRequest) (*slidetypes.CreateGroupResponse, error) {
+	c.m.record("CreateGroup", strings.Join(req.RecipientFBIDs, ",")+" otid="+req.OfflineThreadingID)
+	if err := c.m.errFor("CreateGroup"); err != nil {
+		return nil, c.fail(ctx, err)
+	}
+	c.m.mu.Lock()
+	f := c.m.createGroup
+	c.m.mu.Unlock()
+	if f != nil {
+		return f(req)
+	}
+	resp := &slidetypes.CreateGroupResponse{}
+	resp.Data.ID = madeGroupChat(c.m.count("CreateGroup"))
+	resp.Data.Thread = &slidetypes.FolderOnlyThread{ThreadKey: resp.Data.ID, ID: resp.Data.ID, ThreadSubtype: "invented"}
+	return resp, nil
 }
 
 // sentID is the message ID the fake Meta gives a send with this offline

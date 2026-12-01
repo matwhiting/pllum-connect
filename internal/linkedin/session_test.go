@@ -197,6 +197,8 @@ func TestOnlyTheAllowedCallsExist(t *testing.T) {
 		"MarkConversationRead", "MarkConversationUnread", "Logout",
 		// a new chat's one write (newchat.go), only with --new-chats linkedin
 		"NewChat",
+		// a new group's one write (newgroup.go), only with --new-groups linkedin
+		"NewGroupChat",
 	}
 	typ := reflect.TypeOf((*liClient)(nil)).Elem()
 	var got []string
@@ -208,8 +210,8 @@ func TestOnlyTheAllowedCallsExist(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("liClient = %v\nwant      %v", got, want)
 	}
-	if len(got) != 18 {
-		t.Fatalf("liClient has %d calls, want 18", len(got))
+	if len(got) != 19 {
+		t.Fatalf("liClient has %d calls, want 19", len(got))
 	}
 }
 

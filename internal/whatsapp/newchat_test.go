@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -236,6 +237,43 @@ func TestARepeatedNewChatIsTheSameSend(t *testing.T) {
 	}
 	if left := r.w.newChats.Left(); left != network.WhatsAppNewChatsPerDay-2 {
 		t.Errorf("left %d, want two new chats counted", left)
+	}
+}
+
+// The one-to-one side of C1 (phase 4 review): "not connected" after a new
+// chat's first message may have gone (whatsmeow's retryFrame, request.go,
+// answers it once the frame is out and no socket came back) is never a
+// failure his key could send again as a new message. The send stays his
+// one send: a repeat under the key answers it, nothing is counted or
+// checked again, and the only send after it is that same built message
+// under the same ID, which WhatsApp keeps once (Ruling 10).
+func TestANewChatCutOffAfterItsMessageIsNeverASecondMessage(t *testing.T) {
+	r, c := newChatRig(t)
+	c.with(func() { c.sendErr = whatsmeow.ErrNotConnected })
+	id, _ := r.sendTo(phoneTo(carolJID), "invented hello", "client-invented-nc1")
+	c.attempts(t, 1)
+	time.Sleep(20 * time.Millisecond)
+	if st := r.w.SendState(id); st.State == network.SendFailed {
+		t.Fatalf("a new chat cut off after its message is %+v: his key could send it again", st)
+	}
+	if again, _ := r.sendTo(phoneTo(carolJID), "invented hello", "client-invented-nc1"); again != id {
+		t.Fatalf("the repeat answered %q, want the one send %q", again, id)
+	}
+	c.with(func() { c.sendErr = nil })
+	c.reconnect()
+	if st := r.settled(id); st.State != network.SendSent {
+		t.Fatalf("the send ended %+v", st)
+	}
+	for _, sm := range c.sentMessages() {
+		if sm.id != id {
+			t.Errorf("a message went under %q, want only %q", sm.id, id)
+		}
+	}
+	if left := r.w.newChats.Left(); left != network.WhatsAppNewChatsPerDay-1 {
+		t.Errorf("left %d, want one new chat counted", left)
+	}
+	if n := len(c.checksMade()); n != 1 {
+		t.Errorf("IsOnWhatsApp was asked %d times, want once", n)
 	}
 }
 
@@ -527,5 +565,33 @@ func TestABanOrALogOutHoldsNewChats(t *testing.T) {
 		if err := r.w.newChats.Take(); wire.KindOf(err) != wire.NewChatHold {
 			t.Errorf("after %T Take = %v, want newChatHold", ev, err)
 		}
+	}
+}
+
+// A new chat kept before WhatsApp refused another sends nothing: its job
+// finds the hold, ends failed newChatHold, and gives its count back.
+func TestAQueuedNewChatAfterARefusalSendsNothing(t *testing.T) {
+	r, c := newChatRig(t)
+	if err := r.w.device().Contacts.PutContactName(context.Background(), bobJID, "Bob", "Bob Example"); err != nil {
+		t.Fatal(err)
+	}
+	block := make(chan struct{})
+	c.with(func() { c.sendBlock = block })
+	id1, _ := r.sendTo(phoneTo(bobJID), "invented hello", "client-invented-q3")
+	eventually(t, "the first message to go", func() bool { return len(c.sentMessages()) == 1 })
+	id2, _ := r.sendTo(phoneTo(carolJID), "invented hello", "client-invented-q4")
+	c.with(func() { c.sendBlock, c.sendErr = nil, whatsmeow.ErrServerReturnedError })
+	close(block)
+	if st := r.waitState(id1, network.SendFailed); st.Kind != wire.Refused {
+		t.Fatalf("the first new chat is %+v, want failed refused", st)
+	}
+	if st := r.waitState(id2, network.SendFailed); st.Kind != wire.NewChatHold {
+		t.Errorf("the queued new chat is %+v, want failed newChatHold", st)
+	}
+	if n := len(c.sentMessages()); n != 1 {
+		t.Errorf("%d messages sent, want 1", n)
+	}
+	if v := r.w.newChats.Values.Get("nc.day"); !strings.HasSuffix(v, "\n1") {
+		t.Errorf("nc.day is %q, want the queued new chat's count given back", v)
 	}
 }

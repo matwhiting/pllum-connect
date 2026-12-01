@@ -965,7 +965,8 @@ func TestOnlyTheAllowedWritesExist(t *testing.T) {
 		return out
 	}
 	writer := names(reflect.TypeOf((*waWriter)(nil)).Elem())
-	want := []string{"Download", "GenerateMessageID", "Logout", "MarkRead", "SendAppState", "SendMediaRetryReceipt", "SendMessage", "Upload"}
+	want := []string{"CreateGroupOnce", "Download", "GenerateMessageID", "Logout", "MarkRead", "SendAppState", "SendMediaRetryReceipt",
+		"SendMessage", "Upload"}
 	if !reflect.DeepEqual(writer, want) {
 		t.Fatalf("waWriter has %v, want exactly %v", writer, want)
 	}
@@ -979,9 +980,9 @@ func TestOnlyTheAllowedWritesExist(t *testing.T) {
 	all := append(append([]string(nil), want...), rest...)
 	sort.Strings(all)
 	if !reflect.DeepEqual(client, all) {
-		t.Fatalf("waClient has %v, want the writer's eight and %v", client, rest)
+		t.Fatalf("waClient has %v, want the writer's nine and %v", client, rest)
 	}
-	var _ waWriter = (*whatsmeow.Client)(nil)
+	var _ waWriter = liveClient{}
 }
 
 func TestLogoutForgetsTheLinkAndKeepsTheChats(t *testing.T) {

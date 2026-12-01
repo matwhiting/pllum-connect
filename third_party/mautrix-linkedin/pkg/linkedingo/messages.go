@@ -3,8 +3,9 @@
 //
 // Modified by Pllum Connect on 2026-11-19: SendMessage is tried once
 // (WithoutRetry), and on 2026-12-01: NewChat carries the caller's message
-// to one person under the caller's origin token, tried once (see
-// PLLUM-CHANGES.md at the root of this copy).
+// to one person under the caller's origin token, tried once, and on
+// 2026-12-02: NewGroupChat carries the caller's message to 2 to 10 people
+// the same way (see PLLUM-CHANGES.md at the root of this copy).
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License as published by
@@ -242,6 +243,64 @@ func (c *Client) NewChat(ctx context.Context, participant URN, text string, orig
 		MailboxURN:        c.userEntityURN.AsFsdProfile(),
 		TrackingID:        random.String(16),
 		HostRecipientURNs: []URN{participant.AsFsdProfile()},
+	}
+
+	var messageSentResponse MessageSentResponse
+	_, err := c.newAuthedRequest(http.MethodPost, linkedInVoyagerMessagingDashMessengerMessagesURL).
+		WithJSONPayload(payload).
+		WithQueryParam("action", "createMessage").
+		WithCSRF().
+		WithContentType(contentTypePlaintextUTF8).
+		WithXLIHeaders().
+		WithoutRetry().
+		Do(ctx, &messageSentResponse)
+	if err != nil {
+		return nil, err
+	}
+
+	return &messageSentResponse, nil
+}
+
+// newGroupLimits are the fewest and most people NewGroupChat starts a
+// group with, him aside.
+const (
+	newGroupFewest = 2
+	newGroupMost   = 10
+)
+
+// NewGroupChat starts a group with participants (2 to 10 profile URNs, no
+// two the same person) whose first message is text, under the caller's
+// originToken, with no conversation title: NewChat's request, with every
+// participant in hostRecipientUrns. It is tried once: a network error or a
+// 502 to 504 comes back at once (Pllum Connect's change 5). Anything else
+// asks nothing and returns ErrNewChatRequest.
+func (c *Client) NewGroupChat(ctx context.Context, participants []URN, text string, originToken string) (*MessageSentResponse, error) {
+	if c == nil {
+		return nil, ErrClientIsNil
+	}
+	if len(participants) < newGroupFewest || len(participants) > newGroupMost || text == "" || originToken == "" {
+		return nil, ErrNewChatRequest
+	}
+	recipients := make([]URN, 0, len(participants))
+	seen := make(map[string]bool, len(participants))
+	for _, p := range participants {
+		profile := p.AsFsdProfile()
+		if p.IsEmpty() || seen[profile.String()] {
+			return nil, ErrNewChatRequest
+		}
+		seen[profile.String()] = true
+		recipients = append(recipients, profile)
+	}
+	payload := sendMessagePayload{
+		Message: SendMessage{
+			Body: SendMessageBody{
+				Text: text,
+			},
+			OriginToken: originToken,
+		},
+		MailboxURN:        c.userEntityURN.AsFsdProfile(),
+		TrackingID:        random.String(16),
+		HostRecipientURNs: recipients,
 	}
 
 	var messageSentResponse MessageSentResponse

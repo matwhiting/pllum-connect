@@ -678,3 +678,250 @@ func TestToOnANetworkWithoutNewChatsIsUnsupported(t *testing.T) {
 		t.Errorf("send to a user on instagram gave %s, want unsupported", k)
 	}
 }
+
+// groupsNetwork is a whatsapp network that finds stored groups by their
+// members and starts new ones. It records every call that could write.
+type groupsNetwork struct {
+	*fakeNetwork
+	mu     sync.Mutex
+	asked  [][]network.Recipient // GroupWith's members, as asked
+	groups []network.Outgoing    // SendToGroup's sends
+	state  network.SendState
+}
+
+func (n *groupsNetwork) GroupWith(ctx context.Context, members []network.Recipient) (string, bool, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.asked = append(n.asked, members)
+	if len(members) == 2 && members[0].Phone == "+10000000001" && members[1].Phone == "+10000000002" {
+		return "100000000000000001@g.us", true, nil
+	}
+	return "", false, nil
+}
+
+func (n *groupsNetwork) SendToGroup(ctx context.Context, m network.Outgoing) (string, string, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.groups = append(n.groups, m)
+	if m.Group.Members[0].Phone == "+10000000005" {
+		return "made-nogroup", "", nil
+	}
+	return "made-group", "100000000000000002@g.us", nil
+}
+
+func (n *groupsNetwork) SendState(string) network.SendState {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.state
+}
+
+// SendFor knows the key "client-group" of the send "made-group".
+func (n *groupsNetwork) SendFor(clientID string) (string, error) {
+	if clientID == "client-group" {
+		return "made-group", nil
+	}
+	return "", nil
+}
+
+// written is everything the network was asked that could write.
+func (n *groupsNetwork) written() (groups int, sent network.Outgoing) {
+	n.mu.Lock()
+	groups = len(n.groups)
+	n.mu.Unlock()
+	n.fakeNetwork.mu.Lock()
+	defer n.fakeNetwork.mu.Unlock()
+	return groups, n.fakeNetwork.sent
+}
+
+func startGroups(t *testing.T) (*harness, *groupsNetwork) {
+	t.Helper()
+	wa := &groupsNetwork{fakeNetwork: &fakeNetwork{name: "whatsapp"}}
+	ig := newMetaNetwork()
+	h := startNets(t, func(emit network.Emit) []network.Network {
+		wa.rawEmit, wa.emit = emit, emit.For("whatsapp")
+		ig.rawEmit, ig.emit = emit, emit.For("instagram")
+		return []network.Network{wa, ig}
+	}, nil, nil)
+	result(t, h.hello())
+	return h, wa
+}
+
+func members(phones ...string) []any {
+	out := make([]any, len(phones))
+	for i, p := range phones {
+		out[i] = map[string]any{"phone": p}
+	}
+	return out
+}
+
+func TestGroupWithAnswersOnlyAChatID(t *testing.T) {
+	h, wa := startGroups(t)
+	r := result(t, h.call("g1", "groupWith", map[string]any{"members": members("+10000000001", "+10000000002")}))
+	wantKeys(t, "groupWith", r, "chatID")
+	if r["chatID"] != "100000000000000001@g.us" {
+		t.Errorf("groupWith = %v", r)
+	}
+	r = result(t, h.call("g2", "groupWith", map[string]any{"members": members("+10000000001", "+10000000007")}))
+	wantKeys(t, "groupWith", r, "chatID")
+	if r["chatID"] != nil {
+		t.Errorf("a group nobody holds is %v, want null", r["chatID"])
+	}
+	wa.mu.Lock()
+	asked := append([][]network.Recipient(nil), wa.asked...)
+	wa.mu.Unlock()
+	if len(asked) != 2 || len(asked[0]) != 2 || asked[0][1] != (network.Recipient{Phone: "+10000000002"}) {
+		t.Errorf("the network was asked %+v", asked)
+	}
+	for i, p := range []map[string]any{
+		{},
+		{"members": []any{}},
+		{"members": members("+10000000001")},
+		{"members": members("+10000000001", "+10000000001")},
+		{"members": members("+10000000001", "10000000002")},
+		{"members": []any{map[string]any{"phone": "+10000000001"}, map[string]any{"phone": "+10000000002", "userID": "x"}}},
+		{"members": []any{map[string]any{"phone": "+10000000001"}, map[string]any{}}},
+	} {
+		if k := kindOf(t, h.call(fmt.Sprintf("b%d", i), "groupWith", p)); k != string(wire.BadRequest) {
+			t.Errorf("groupWith %v gave %s, want badRequest", p, k)
+		}
+	}
+	if k := kindOf(t, igCall(h, "u1", "groupWith", map[string]any{"members": []any{
+		map[string]any{"userID": "17840000000000011"}, map[string]any{"userID": "17840000000000022"},
+	}})); k != string(wire.Unsupported) {
+		t.Errorf("groupWith on a network without groups gave %s, want unsupported", k)
+	}
+}
+
+func TestGroupWithSendsNothing(t *testing.T) {
+	h, wa := startGroups(t)
+	result(t, h.call("g1", "groupWith", map[string]any{"members": members("+10000000001", "+10000000002")}))
+	result(t, h.call("g2", "groupWith", map[string]any{"members": members("+10000000003", "+10000000004")}))
+	if groups, sent := wa.written(); groups != 0 || sent != (network.Outgoing{}) {
+		t.Errorf("groupWith wrote: %d groups, send %+v", groups, sent)
+	}
+}
+
+func TestSendToAGroupAnswersItsChat(t *testing.T) {
+	h, wa := startGroups(t)
+	r := result(t, h.call("s1", "send", map[string]any{
+		"group": map[string]any{"members": members("+10000000001", "+10000000003"), "name": "Invented Name"},
+		"text":  "invented hello", "clientID": "client-group",
+	}))
+	wantKeys(t, "send", r, "messageID", "chatID")
+	if r["messageID"] != "made-group" || r["chatID"] != "100000000000000002@g.us" {
+		t.Errorf("send to a group = %v", r)
+	}
+	r = result(t, h.call("s2", "send", map[string]any{
+		"group": map[string]any{"members": members("+10000000005", "+10000000006")}, "text": "invented hello",
+		"clientID": "client-nogroup",
+	}))
+	if r["messageID"] != "made-nogroup" || r["chatID"] != nil {
+		t.Errorf("send to a group not made yet = %v, want chatID null", r)
+	}
+	wa.mu.Lock()
+	defer wa.mu.Unlock()
+	if len(wa.groups) != 2 {
+		t.Fatalf("the network was asked %d groups, want 2", len(wa.groups))
+	}
+	m := wa.groups[0]
+	if m.ChatID != "" || m.To != nil || m.Text != "invented hello" || m.ClientID != "client-group" || m.Group == nil ||
+		m.Group.Name != "Invented Name" || len(m.Group.Members) != 2 || m.Group.Members[1] != (network.Recipient{Phone: "+10000000003"}) {
+		t.Errorf("the network was asked %+v (group %+v)", m, m.Group)
+	}
+}
+
+func TestSendWithGroupAndToIsABadRequest(t *testing.T) {
+	h, wa := startGroups(t)
+	group := map[string]any{"members": members("+10000000001", "+10000000003")}
+	for i, p := range []map[string]any{
+		{"group": group, "to": map[string]any{"phone": "+10000000003"}, "text": "x"},
+		{"group": group, "chatID": "100000000000000002@g.us", "text": "x"},
+		{"group": group, "to": map[string]any{"phone": "+10000000003"}, "chatID": "10000000003@s.whatsapp.net", "text": "x"},
+		{"group": map[string]any{"members": members("+10000000001")}, "text": "x"},
+		{"group": map[string]any{"members": members("+10000000001", "+10000000001")}, "text": "x"},
+		{"group": map[string]any{}, "text": "x"},
+		{"group": group},
+		{"group": group, "text": ""},
+	} {
+		if k := kindOf(t, h.call(fmt.Sprintf("b%d", i), "send", p)); k != string(wire.BadRequest) {
+			t.Errorf("send %v gave %s, want badRequest", p, k)
+		}
+	}
+	if groups, sent := wa.written(); groups != 0 || sent != (network.Outgoing{}) {
+		t.Errorf("a bad request reached the network: %d groups, send %+v", groups, sent)
+	}
+}
+
+// A group's send needs the caller's key, so an answer lost and asked again
+// never makes a second group, and words: whitespace alone is no message.
+func TestAGroupSendNeedsAKeyAndText(t *testing.T) {
+	h, wa := startGroups(t)
+	group := map[string]any{"members": members("+10000000001", "+10000000003"), "name": "Invented Name"}
+	for i, p := range []map[string]any{
+		{"group": group, "text": "invented hello"},
+		{"group": group, "text": "invented hello", "clientID": ""},
+		{"group": group, "text": " ", "clientID": "client-group"},
+		{"group": group, "text": "\n\t \r\n", "clientID": "client-group"},
+	} {
+		if k := kindOf(t, h.call(fmt.Sprintf("k%d", i), "send", p)); k != string(wire.BadRequest) {
+			t.Errorf("send %v gave %s, want badRequest", p, k)
+		}
+	}
+	if groups, _ := wa.written(); groups != 0 {
+		t.Errorf("a group send without a key or words reached the network")
+	}
+}
+
+func TestGroupWithAFileIsABadRequest(t *testing.T) {
+	h, wa := startGroups(t)
+	group := map[string]any{"members": members("+10000000001", "+10000000003")}
+	for i, p := range []map[string]any{
+		{"group": group, "text": "x", "file": "/invented/photo.jpg"},
+		{"group": group, "text": "x", "replyTo": "3EB0INVENTED"},
+	} {
+		if k := kindOf(t, h.call(fmt.Sprintf("f%d", i), "send", p)); k != string(wire.BadRequest) {
+			t.Errorf("send %v gave %s, want badRequest", p, k)
+		}
+	}
+	if groups, _ := wa.written(); groups != 0 {
+		t.Errorf("a group with a file or reply reached the network")
+	}
+}
+
+func TestGroupOnANetworkWithoutGroupsIsUnsupported(t *testing.T) {
+	h, _ := startGroups(t)
+	p := map[string]any{"group": map[string]any{"members": []any{
+		map[string]any{"userID": "17840000000000011"}, map[string]any{"userID": "17840000000000022"},
+	}}, "text": "x", "clientID": "client-ig"}
+	if k := kindOf(t, igCall(h, "u1", "send", p)); k != string(wire.Unsupported) {
+		t.Errorf("send to a group on instagram gave %s, want unsupported", k)
+	}
+}
+
+func TestSendStatusCarriesChatIDAndNotAdded(t *testing.T) {
+	h, wa := startGroups(t)
+	wa.mu.Lock()
+	wa.state = network.SendState{State: network.SendSent, ChatID: "g1", NotAdded: 1}
+	wa.mu.Unlock()
+	r := result(t, h.call("a", "sendStatus", map[string]any{"messageID": "made-group"}))
+	wantKeys(t, "sendStatus", r, "state", "chatID", "notAdded")
+	if r["state"] != "sent" || r["chatID"] != "g1" || r["notAdded"] != float64(1) {
+		t.Errorf("sendStatus = %v, want sent in g1 with one not added", r)
+	}
+	r = result(t, h.call("b", "sendStatus", map[string]any{"clientID": "client-group"}))
+	if r["messageID"] != "made-group" || r["chatID"] != "g1" || r["notAdded"] != float64(1) {
+		t.Errorf("sendStatus by key = %v", r)
+	}
+	// A failed send still names the chat it was for.
+	wa.mu.Lock()
+	wa.state = network.SendState{State: network.SendFailed, Kind: wire.Refused, ChatID: "g1"}
+	wa.mu.Unlock()
+	r = result(t, h.call("c", "sendStatus", map[string]any{"messageID": "made-group"}))
+	wantKeys(t, "sendStatus", r, "state", "kind", "chatID")
+	// A state without them answers neither.
+	wa.mu.Lock()
+	wa.state = network.SendState{State: network.SendSent}
+	wa.mu.Unlock()
+	r = result(t, h.call("d", "sendStatus", map[string]any{"messageID": "made-group"}))
+	wantKeys(t, "sendStatus", r, "state")
+}
