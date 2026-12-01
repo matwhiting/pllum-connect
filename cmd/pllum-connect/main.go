@@ -167,7 +167,7 @@ func networks(st *store.Store, dir string, key [32]byte, emit network.Emit, opts
 		whatsapp.New(st, dir, key, emit.For(whatsapp.Name)).WithMedia(media),
 		ig,
 		m,
-		linkedin.New(st, dir, key, emit.For(linkedin.Name), linkedin.Options{Media: media, HistoryQueue: opts.historyQueue}),
+		linkedin.New(st, dir, key, emit.For(linkedin.Name), linkedin.Options{Media: media, HistoryQueue: opts.historyQueue, NewChats: opts.newChats[linkedin.Name]}),
 	}
 }
 

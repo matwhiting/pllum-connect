@@ -141,3 +141,29 @@ func TestAKnownParticipantIsFoundByID(t *testing.T) {
 		t.Errorf("another network's participant was found")
 	}
 }
+
+func TestAOneToOneIsFoundByThePersonInIt(t *testing.T) {
+	s := openTest(t)
+	self := Participant{ID: "ACoAAInventedSelf", IsSelf: true}
+	for _, c := range []ChatInfo{
+		{ID: "urn:invented:group", Kind: "group", LastActivityMs: 30, Participants: []Participant{{ID: "ACoAAInventedBob"}, {ID: "ACoAAInventedCarol"}, self}},
+		{ID: "urn:invented:two", Kind: "single", LastActivityMs: 20, Participants: []Participant{{ID: "ACoAAInventedBob"}, {ID: "ACoAAInventedCarol"}, self}},
+		{ID: "urn:invented:bob-old", Kind: "single", LastActivityMs: 10, Participants: []Participant{{ID: "ACoAAInventedBob"}, self}},
+		{ID: "urn:invented:bob-new", Kind: "single", LastActivityMs: 15, Participants: []Participant{{ID: "ACoAAInventedBob"}, self}},
+	} {
+		if err := s.PutChat("linkedin", c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if chat, ok, err := s.OneToOneWith("linkedin", "ACoAAInventedBob"); chat != "urn:invented:bob-new" || !ok || err != nil {
+		t.Errorf("OneToOneWith Bob = %q, %v, %v; want the newer one-to-one", chat, ok, err)
+	}
+	for _, who := range []string{"ACoAAInventedCarol", "ACoAAInventedSelf", "ACoAAInventedNobody"} {
+		if chat, ok, err := s.OneToOneWith("linkedin", who); ok || err != nil {
+			t.Errorf("OneToOneWith %s = %q, %v, %v; want none", who, chat, ok, err)
+		}
+	}
+	if _, ok, _ := s.OneToOneWith("instagram", "ACoAAInventedBob"); ok {
+		t.Errorf("another network's chat was found")
+	}
+}

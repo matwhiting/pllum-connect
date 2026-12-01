@@ -89,12 +89,15 @@ func (l *LinkedIn) startQueue(gen int) {
 	}()
 }
 
-// queuePushedBack tells the queue LinkedIn pushed back (a pause status, on
-// any request, live work's included; a media CDN's 429 or 999) or ended the
-// session: it holds a day.
+// queuePushedBack tells the queue and the new chats LinkedIn pushed back (a
+// pause status, on any request, live work's included; a media CDN's 429 or
+// 999) or ended the session: each holds a day.
 func (l *LinkedIn) queuePushedBack(kind wire.Kind) {
 	if l.bq != nil {
 		l.bq.PushedBack(kind)
+	}
+	if l.newChats != nil {
+		l.newChats.Hold(kind)
 	}
 }
 

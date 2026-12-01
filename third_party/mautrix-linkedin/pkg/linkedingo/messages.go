@@ -2,7 +2,9 @@
 // Copyright (C) 2025 Sumner Evans
 //
 // Modified by Pllum Connect on 2026-11-19: SendMessage is tried once
-// (WithoutRetry; see PLLUM-CHANGES.md at the root of this copy).
+// (WithoutRetry), and on 2026-12-01: NewChat carries the caller's message
+// to one person under the caller's origin token, tried once (see
+// PLLUM-CHANGES.md at the root of this copy).
 //
 // This program is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Affero General Public License as published by
@@ -21,12 +23,12 @@ package linkedingo
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"go.mau.fi/util/jsontime"
 	"go.mau.fi/util/random"
@@ -215,22 +217,31 @@ func (c *Client) SendMessage(ctx context.Context, conversationURN URN, body Send
 	return &messageSentResponse, nil
 }
 
-func (c *Client) NewChat(ctx context.Context, title string, participants []URN) (*MessageSentResponse, error) {
+// ErrNewChatRequest is NewChat asked without a participant, a text or an
+// origin token: nothing is sent.
+var ErrNewChatRequest = errors.New("linkedingo: a new chat needs one participant, a text and an origin token")
+
+// NewChat starts a one-to-one with participant (a profile URN) whose first
+// message is text, under the caller's originToken, with no conversation
+// title. It is tried once: a network error or a 502 to 504 comes back at
+// once (Pllum Connect's change 4).
+func (c *Client) NewChat(ctx context.Context, participant URN, text string, originToken string) (*MessageSentResponse, error) {
 	if c == nil {
 		return nil, ErrClientIsNil
 	}
-	transactionID := uuid.NewString()
+	if participant.IsEmpty() || text == "" || originToken == "" {
+		return nil, ErrNewChatRequest
+	}
 	payload := sendMessagePayload{
 		Message: SendMessage{
 			Body: SendMessageBody{
-				Text: "New chat",
+				Text: text,
 			},
-			OriginToken: transactionID,
+			OriginToken: originToken,
 		},
 		MailboxURN:        c.userEntityURN.AsFsdProfile(),
 		TrackingID:        random.String(16),
-		HostRecipientURNs: participants,
-		ConversationTitle: title,
+		HostRecipientURNs: []URN{participant.AsFsdProfile()},
 	}
 
 	var messageSentResponse MessageSentResponse
@@ -240,6 +251,7 @@ func (c *Client) NewChat(ctx context.Context, title string, participants []URN) 
 		WithCSRF().
 		WithContentType(contentTypePlaintextUTF8).
 		WithXLIHeaders().
+		WithoutRetry().
 		Do(ctx, &messageSentResponse)
 	if err != nil {
 		return nil, err

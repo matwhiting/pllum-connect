@@ -84,6 +84,8 @@ type sendRequest struct {
 	OriginToken string `json:"originToken,omitempty"`
 	Target      string `json:"target,omitempty"` // the line a reaction is to
 	Emoji       string `json:"emoji,omitempty"`
+	NewChat     bool   `json:"newChat,omitempty"` // a new chat's first message (newchat.go): no chat row until LinkedIn answers
+	Person      string `json:"person,omitempty"`  // a new chat's person, by member ID
 }
 
 // writeGate is the run a write may be asked on now: he is signed in (live,
@@ -406,6 +408,10 @@ func (l *LinkedIn) deliver(base context.Context, id string) {
 	var req sendRequest
 	if json.Unmarshal(o.Request, &req) != nil || req.OriginToken == "" {
 		l.fail(id, wire.Internal)
+		return
+	}
+	if req.NewChat {
+		l.deliverNew(base, id, o, req)
 		return
 	}
 	gen, cli := l.running()

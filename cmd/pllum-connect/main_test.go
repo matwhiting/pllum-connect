@@ -329,7 +329,7 @@ func TestNewChatsFlagTurnsOnOnlyTheNetworksItNames(t *testing.T) {
 	}
 	defer st.Close()
 	ctx := context.Background()
-	for _, named := range []string{"instagram", "messenger"} {
+	for _, named := range []string{"instagram", "messenger", "linkedin"} {
 		for _, n := range networks(st, dir, key, network.Emit(func(map[string]any) {}), options{newChats: map[string]bool{named: true}}) {
 			defer n.Stop()
 			nc, ok := n.(newChatTester)

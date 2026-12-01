@@ -78,6 +78,9 @@ type liClient interface {
 	IsLoggedIn() bool
 
 	SendMessage(ctx context.Context, conversationURN linkedingo.URN, body linkedingo.SendMessageBody, renderContent []linkedingo.SendRenderContent, transactionID string) (*linkedingo.MessageSentResponse, error)
+	// NewChat is the patched library's (PLLUM-CHANGES.md, change 4): his
+	// text to one member, under the origin token, asked once.
+	NewChat(ctx context.Context, participant linkedingo.URN, text string, originToken string) (*linkedingo.MessageSentResponse, error)
 	UploadMedia(ctx context.Context, mediaUploadType linkedingo.MediaUploadType, filename, contentType string, size int, r io.Reader) (linkedingo.URN, error)
 	SendReaction(ctx context.Context, messageURN linkedingo.URN, emoji string) error
 	RemoveReaction(ctx context.Context, messageURN linkedingo.URN, emoji string) error
@@ -107,6 +110,9 @@ type Options struct {
 	// HistoryQueue gives the network a history queue (backlog.go): each
 	// conversation paged on past 730 days to its start, in the background.
 	HistoryQueue bool
+	// NewChats lets the network start a one-to-one with his first message
+	// (newchat.go; --new-chats linkedin): at most three a local day.
+	NewChats bool
 }
 
 // realClient is linkedingo's client, with the page's User-Agent in place of
@@ -204,6 +210,12 @@ type LinkedIn struct {
 	// The sends in line (writes.go): one goroutine sends them, in order.
 	outbox network.Outbox
 
+	// New chats (newchat.go), with Options.NewChats only: nil without, and
+	// then none is started. ncmu makes them one at a time, from the repeat
+	// check to the kept send.
+	newChats *network.NewChats
+	ncmu     sync.Mutex
+
 	// The media folder every network shares (media.go).
 	media *mediacache.Cache
 }
@@ -248,8 +260,14 @@ func New(st *store.Store, dir string, key [32]byte, emit network.Emit, opts Opti
 	if opts.HistoryQueue {
 		l.bq = l.newBacklog()
 		l.bqGen = -1
-		// Any pause status, live work's included, holds the queue a day: a
-		// pause ends the run, so the queue would not see it otherwise.
+	}
+	if opts.NewChats {
+		l.newChats = &network.NewChats{Values: l.values, Clock: networkClock{l}, PerDay: network.LinkedInNewChatsPerDay}
+	}
+	if l.bq != nil || l.newChats != nil {
+		// Any pause status, live work's included, holds the queue and the
+		// new chats a day: a pause ends the run, so the queue would not see
+		// it otherwise.
 		l.pause.pushedBack = func() { l.queuePushedBack(wire.RateLimited) }
 	}
 	return l

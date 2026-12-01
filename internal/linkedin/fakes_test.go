@@ -131,6 +131,10 @@ type fakeLinkedIn struct {
 	nsent int
 	// uploads are the files UploadMedia was given.
 	uploads []upload
+	// newChats are the NewChat calls' arguments; newChatAnswer, when set,
+	// answers them (otherwise his message in conversation 9001).
+	newChats      []newChat
+	newChatAnswer func(participant, text string) (*linkedingo.MessageSentResponse, error)
 	// download, when set, answers DownloadHTTP; otherwise an empty 200.
 	download func(url string) (*http.Response, error)
 }
@@ -489,6 +493,27 @@ func (c *fakeClient) SendMessage(ctx context.Context, conv linkedingo.URN, body 
 	return c.f.sentNow(conv.String(), body), nil
 }
 
+// newChat is one NewChat call's arguments.
+type newChat struct {
+	participant, text, token string
+}
+
+func (c *fakeClient) NewChat(ctx context.Context, participant linkedingo.URN, text, token string) (*linkedingo.MessageSentResponse, error) {
+	c.f.enter()
+	defer c.f.leave()
+	c.f.mu.Lock()
+	c.f.newChats = append(c.f.newChats, newChat{participant: participant.String(), text: text, token: token})
+	answer := c.f.newChatAnswer
+	c.f.mu.Unlock()
+	if err := c.f.record(c, "NewChat", participant.String()); err != nil {
+		return nil, err
+	}
+	if answer != nil {
+		return answer(participant.String(), text)
+	}
+	return c.f.sentNow(convURN(9001), linkedingo.SendMessageBody{Text: text}), nil
+}
+
 func (c *fakeClient) UploadMedia(ctx context.Context, t linkedingo.MediaUploadType, filename, contentType string, size int, r io.Reader) (linkedingo.URN, error) {
 	data, _ := io.ReadAll(r)
 	c.f.mu.Lock()
@@ -576,6 +601,8 @@ type rig struct {
 	queue   bool
 	qc      *queueClock
 	queueOn atomic.Bool
+	// newChats makes each network with new chats (--new-chats linkedin).
+	newChats bool
 }
 
 func newRig(t *testing.T) *rig {
@@ -600,7 +627,7 @@ func (r *rig) restart() {
 		r.l.Stop()
 	}
 	r.ev = &events{}
-	r.l = New(r.st, r.dir, testKey, r.ev.Emit, Options{NewClient: r.f.newClient, Clock: r.clock, HistoryQueue: r.queue})
+	r.l = New(r.st, r.dir, testKey, r.ev.Emit, Options{NewClient: r.f.newClient, Clock: r.clock, HistoryQueue: r.queue, NewChats: r.newChats})
 	if r.queue {
 		r.qc = &queueClock{fakeClock: r.clock}
 		r.l.bq.Clock = r.qc

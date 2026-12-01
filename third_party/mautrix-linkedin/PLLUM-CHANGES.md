@@ -74,3 +74,28 @@ Every change, and nothing else:
 - Test: `pkg/linkedingo/realtime_pllum_test.go` (a fake round-tripper; no
   request leaves the machine).
 - Drop it when the library reads the heartbeat's status itself.
+
+## 4. A new chat carries his message, to one person, once (2026-12-01)
+
+- `pkg/linkedingo/messages.go`: `NewChat` becomes
+  `func (c *Client) NewChat(ctx context.Context, participant URN, text string, originToken string) (*MessageSentResponse, error)`.
+  It sends `text` in place of the library's fixed "New chat", under the
+  caller's `originToken` in place of a new UUID, to exactly one participant
+  (its profile URN, as `AsFsdProfile`), with no conversation title, and adds
+  `.WithoutRetry()` to its request chain, as `SendMessage` has (change 2).
+  With no participant, text or origin token it asks nothing and returns
+  `ErrNewChatRequest`. The `uuid` import it no longer needs goes.
+- Why: the library's `NewChat` opened every conversation with the words "New
+  chat" as its first message, so a first message from Pllum would have
+  been two messages, the first one not his. It also made its own origin
+  token, so Pllum Connect could not keep the send under the ID it answers
+  with (`li-pending:<origin token>`), and it went through `DoRaw`'s retry
+  loop, so one new chat could reach LinkedIn up to six times. Pllum Connect
+  asks it once, ever, only with `--new-chats linkedin`, at most three a
+  local day, and starts only one-to-ones.
+- Test: `pkg/linkedingo/newchat_pllum_test.go` (fake round-trippers; no
+  request leaves the machine): the body holds his text and the caller's
+  origin token, one recipient and no title, never "New chat"; a 502 is one
+  request; missing parts ask nothing.
+- Drop it when the library's `NewChat` takes the first message and the
+  origin token and can send without retrying.

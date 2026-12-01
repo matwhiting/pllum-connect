@@ -578,3 +578,29 @@ func (s *Store) KnownParticipant(network, id string) (Participant, bool) {
 	p.Name, p.Phone, p.Handle = name.String, phone.String, handle.String
 	return p, true
 }
+
+// OneToOneWith is the newest one-to-one the network holds with the person
+// of this ID: a placed, writable chat of kind single whose only other
+// participant is them. ok is false when there is none.
+func (s *Store) OneToOneWith(network, id string) (chatID string, ok bool, err error) {
+	if err := s.ready(); err != nil {
+		return "", false, err
+	}
+	if network == "" || id == "" {
+		return "", false, errBadRequest
+	}
+	err = s.db.QueryRow(`SELECT c.chat_id FROM chats c
+			JOIN participants p ON p.network = c.network AND p.chat_id = c.chat_id
+			WHERE c.network = ? AND c.kind = 'single' AND c.placed = 1 AND c.read_only = 0
+				AND p.participant_id = ? AND NOT p.is_self
+				AND NOT EXISTS (SELECT 1 FROM participants q WHERE q.network = c.network AND q.chat_id = c.chat_id
+					AND NOT q.is_self AND q.participant_id <> ?)
+			ORDER BY c.last_activity_ms DESC, c.rid DESC LIMIT 1`, network, id, id).Scan(&chatID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, dbErr(err)
+	}
+	return chatID, true, nil
+}
