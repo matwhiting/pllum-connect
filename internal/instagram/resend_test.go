@@ -26,7 +26,9 @@ import (
 // I1: the library must never POST a send again by itself. With NoRetry it
 // asks once (MakeRequestOnce) instead of up to six times.
 func TestTheSendMutationsAreAskedOnce(t *testing.T) {
-	for _, name := range []string{"IGDirectTextSendMutation", "IGDirectMediaSendMutation"} {
+	// The group create (newgroup.go) too: re-POSTed after a 5xx or a broken
+	// connection, one send could make several groups.
+	for _, name := range []string{"IGDirectTextSendMutation", "IGDirectMediaSendMutation", "useCreateOpenGroupThreadOffMsysMutation"} {
 		doc, ok := graphql.GraphQLDocs[name]
 		if !ok {
 			t.Fatalf("no GraphQL doc %s", name)
@@ -56,6 +58,9 @@ func TestWhatMayHaveReachedMeta(t *testing.T) {
 		{"a refused connection (dial)", requestFailed("dial", syscall.ECONNREFUSED), false},
 		{"no route to Meta (dial)", requestFailed("dial", &net.DNSError{Err: "no such host", Name: "meta.invalid"}), false},
 		{"a dial that timed out", requestFailed("dial", context.DeadlineExceeded), false},
+		{"a dial after the library's retries (an earlier try may have gone)", fmt.Errorf("%w: %w", httpclient.ErrMaxRetriesReached, requestFailed("dial", syscall.ECONNREFUSED)), true},
+		{"a dial error not in the library's shape", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}, true},
+		{"a proxy that would not connect", requestFailed("proxyconnect", syscall.ECONNREFUSED), true},
 		{"a connection reset after the body went", requestFailed("read", syscall.ECONNRESET), true},
 		{"a write that broke off", requestFailed("write", syscall.EPIPE), true},
 		{"a 500", status(500), true},

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/matwhiting/pllum-connect/internal/network"
+	"github.com/matwhiting/pllum-connect/internal/store"
 	"github.com/matwhiting/pllum-connect/internal/wire"
 )
 
@@ -56,5 +57,32 @@ func TestMessengerGroupWithFindsHisGroupAndAsksNothing(t *testing.T) {
 	var n2 network.Network = h.m
 	if _, ok := n2.(network.NewGroupSender); ok {
 		t.Errorf("Messenger can start a group: its new groups are not made this phase")
+	}
+}
+
+// M3: an encrypted group ("<id>@g.us") is stored with no members until a
+// listing names them, so groupWith does not find it: it answers none,
+// never another group.
+func TestMessengerGroupWithNeverFindsAnEncryptedGroupWithoutMembers(t *testing.T) {
+	f := newFakeMeta()
+	withMembers(f, frankFBID, ginaFBID)
+	h := newHarnessOver(t, t.TempDir()+"/connect", f)
+	h.signIn(t)
+	const enc = "9900000000000077" + groupSuffix
+	if err := h.st.PutChat(Name, store.ChatInfo{ID: enc, Kind: "group"}); err != nil {
+		t.Fatal(err)
+	}
+	if c, ok, err := h.st.Chat(Name, enc); err != nil || !ok || len(c.Participants) != 0 {
+		t.Fatalf("the encrypted group is %+v, %v, %v; want it held with no members", c, ok, err)
+	}
+	// Its people (as the network knows them, not the store) find nothing.
+	members := []network.Recipient{{UserID: keyID(aliceFBID)}, {UserID: keyID(bobFBID)}}
+	if chat, ok, err := h.m.GroupWith(context.Background(), members); ok || err != nil {
+		t.Errorf("groupWith Alice and Bob = %q, %v, %v; want none", chat, ok, err)
+	}
+	// Frank and Gina still find their unencrypted group, not it.
+	members = []network.Recipient{{UserID: keyID(frankFBID)}, {UserID: keyID(ginaFBID)}}
+	if chat, ok, err := h.m.GroupWith(context.Background(), members); !ok || err != nil || chat != keyID(groupOne) {
+		t.Errorf("groupWith Frank and Gina = %q, %v, %v; want groupOne", chat, ok, err)
 	}
 }

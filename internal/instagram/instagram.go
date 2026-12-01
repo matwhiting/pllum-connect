@@ -153,6 +153,9 @@ type Instagram struct {
 	// New groups (newgroup.go), with WithNewGroups after WithNewChats only:
 	// false without, and then none is started.
 	newGroups bool
+	// moveOnto moves a new group's send onto the group Meta made
+	// (store.SetOutgoingChat; a test's failure, in tests).
+	moveOnto func(id, chat string, request []byte) error
 }
 
 var (
@@ -180,6 +183,7 @@ func New(st *store.Store, dir string, key [32]byte, emit network.Emit) *Instagra
 		media:         mediacache.New(dir, key),
 	}
 	g.newClient = func(p instameow.ClientParams) igClient { return instameow.NewClient(p) }
+	g.moveOnto = func(id, chat string, request []byte) error { return st.SetOutgoingChat(Name, id, chat, request) }
 	// The pace reads the adapter's clock when it runs, so a test's clock,
 	// set after New, is the one it uses.
 	g.pace = &meta.Pace{
@@ -576,11 +580,22 @@ func (g *Instagram) signInFailed(gen int, kind wire.Kind) {
 // that began while it waited goes alone. Otherwise it is not made (notConnected), and the
 // queue asks again after its gap.
 func (g *Instagram) request(ctx context.Context, gen int, fn func(ctx context.Context) error) error {
+	return g.requestWhen(ctx, gen, nil, fn)
+}
+
+// requestWhen is request, asked only if may (when given) still holds once
+// the request's turn in the pace has come, right before it is asked; else
+// nothing is asked and it is notConnected.
+func (g *Instagram) requestWhen(ctx context.Context, gen int, may func() bool, fn func(ctx context.Context) error) error {
 	live := func() bool { return g.current(gen) }
 	if network.IsBacklog(ctx) {
 		live = func() bool {
 			return g.current(gen) && g.traffic.Quiet(g.clock.Now(), network.BacklogQuiet) && (g.bq == nil || g.bq.MayAsk())
 		}
+	}
+	if may != nil {
+		current := live
+		live = func() bool { return current() && may() }
 	}
 	return g.sess.Request(ctx, live, func(ctx context.Context) error {
 		end := g.traffic.Begin(ctx, g.clock.Now())

@@ -8,9 +8,13 @@ import (
 
 // Groups. GroupWith finds the group the store holds with exactly these
 // people and him, each by their FBID (the participant ID the store gives
-// them, in an unencrypted group and an encrypted one alike), from the
-// store only: it asks Meta nothing and needs no flag, so a send into it by
-// its chat ID reuses a group he already has. Messenger starts no group in
+// them), from the store only: it asks Meta nothing and needs no flag, so a
+// send into it by its chat ID reuses a group he already has. It finds only
+// a group whose members the store holds: an unencrypted group's, as the
+// listings name them. An encrypted group ("<id>@g.us") is stored with no
+// members when its first line makes it (encryptedChatFor), so until a
+// listing names its people it is never found, and the answer is none,
+// never another group. Messenger starts no group in
 // this version: a new Messenger group would not be end-to-end encrypted
 // (the library makes only an unencrypted one, and every new Messenger chat
 // here is encrypted), so Messenger is no network.NewGroupSender, `send`

@@ -26,17 +26,35 @@ package instagram
 //
 // The create's OfflineThreadingID is its own (igconnector makes a new epoch
 // ID for it), never the first message's.
+//
+// What the library may ask besides (fix round 1). The create's GraphQL doc
+// has no NoRetry at v0.2611.0, so httpclient.makeRequest would POST it up
+// to five more times after a 5xx, a 429 or a broken connection; writes.go's
+// init marks it NoRetry, as it does the two send mutations, so each is one
+// POST (TestTheSendMutationsAreAskedOnce). makeGraphQLRequest (instameow/
+// graphql.go) is called with allowReload, so two library paths remain, as
+// for every send: Meta's "please reload the page" answer (1357004) reloads
+// the inbox (ReloadIndex, at most once per 15 minutes) and asks the create
+// once more, outside the pace (Meta refused the first, so at most one group
+// is made); and a "content unavailable" answer makes the library check the
+// account's notices (checkAccountNotice, one request). Neither retries a
+// create that may have been made. A new one-to-one's FetchThreadID (and a
+// send into the group by chat ID, which reads its long thread ID once) is
+// a read through httpclient.MakeRequest, which keeps the library's
+// retries; it is not a GraphQL doc and can't be flagged.
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -480,7 +498,7 @@ func TestARefusedGroupHoldsAndAnUnsentOneDoesNot(t *testing.T) {
 	}
 
 	h2 := groupHarness(t, withNewGroups)
-	h2.m.setErr("CreateGroup", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("invented refusal")})
+	h2.m.setErr("CreateGroup", dialFailed())
 	id, _, err = h2.sendGroup("invented hello", "client-invented-1", bobIG, carolIG)
 	if err != nil {
 		t.Fatalf("SendToGroup: %v", err)
@@ -777,6 +795,130 @@ func TestAGroupNeverAskedIsFailedAtTheNextStart(t *testing.T) {
 	}
 	if st := h2.g.SendState("otid:5550000000000079"); st.State != network.SendUnknown {
 		t.Errorf("a group asked is %+v after a restart, want unknown", st)
+	}
+}
+
+// dialFailed is a request whose connection was never made, as the library
+// answers it: ErrRequestFailed around the transport's url.Error around the
+// dial's OpError, asked once (NoRetry).
+func dialFailed() error {
+	return fmt.Errorf("%w: %w", httpclient.ErrRequestFailed,
+		&url.Error{Op: "Post", URL: "https://meta.invalid/api/graphql/", Err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("invented refusal")}})
+}
+
+// C1 and Ruling 11: once the create may have left the Mac, whatever came
+// back is unknown, never "not reached": a dial after the library's own
+// retries (an earlier try may have gone), a connection that broke after it
+// was made, a dial error in a shape the library doesn't give.
+func TestACreateThatMayHaveLeftIsUnknown(t *testing.T) {
+	for name, err := range map[string]error{
+		"a dial after retries": fmt.Errorf("%w: %w", httpclient.ErrMaxRetriesReached, dialFailed()),
+		"a reset after the body went": fmt.Errorf("%w: %w", httpclient.ErrRequestFailed,
+			&url.Error{Op: "Post", URL: "https://meta.invalid/api/graphql/", Err: &net.OpError{Op: "read", Net: "tcp", Err: errors.New("invented reset")}}),
+		"a bare dial error": &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("invented refusal")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := groupHarness(t, withNewGroups)
+			h.m.setErr("CreateGroup", err)
+			id, _, serr := h.sendGroup("invented hello", "client-invented-1", bobIG, carolIG)
+			if serr != nil {
+				t.Fatalf("SendToGroup: %v", serr)
+			}
+			if st := h.g.SendState(id); st.State != network.SendUnknown {
+				t.Errorf("the group is %+v, want unknown", st)
+			}
+			if groups := h.groupsLeft(); groups != network.InstagramNewGroupsPerDay-1 {
+				t.Errorf("left %d groups, want it counted (not given back)", groups)
+			}
+			h.m.setErr("CreateGroup", nil)
+			if id2, _, err := h.sendGroup("invented hello", "client-invented-1", bobIG, carolIG); id2 != id || err != nil {
+				t.Errorf("the repeat answered %q %v, want %q", id2, err, id)
+			}
+			if got := h.m.count("CreateGroup"); got != 1 {
+				t.Errorf("CreateGroup asked %d times, want once", got)
+			}
+		})
+	}
+}
+
+// M5: a first message whose connection was never made is handled as a
+// create's: failed offline, nothing held (the group stays).
+func TestAFirstMessageThatNeverLeftHoldsNothing(t *testing.T) {
+	h := groupHarness(t, withNewGroups)
+	h.m.setErr("SendMessage", dialFailed())
+	id, _, err := h.sendGroup("invented hello", "client-invented-1", bobIG, carolIG)
+	if err != nil {
+		t.Fatalf("SendToGroup: %v", err)
+	}
+	if st := h.g.SendState(id); st.State != network.SendFailed || st.Kind != wire.Offline || st.ChatID != madeGroupChat(1) {
+		t.Errorf("the send is %+v, want failed offline naming the group", st)
+	}
+	if left := h.left(); left != network.InstagramNewChatsPerDay-1 {
+		t.Errorf("left %d new chats, want one counted and no hold", left)
+	}
+}
+
+// M1 (Ruling 9): a hold that begins while the create waits its turn in the
+// pace (Messenger's pushback, say) stops it right before it is asked.
+func TestAHoldDuringThePaceWaitAsksNothing(t *testing.T) {
+	var armed atomic.Bool
+	var g *Instagram
+	h := groupHarness(t, withNewGroups, func(h *harness) {
+		g = h.g
+		h.g.clock = sleepHook{fakeClock: h.clock, on: func() {
+			if armed.CompareAndSwap(true, false) {
+				g.HoldQueue(wire.RateLimited) // the peer's pushback, mid-wait
+			}
+		}}
+	})
+	armed.Store(true)
+	id, _, err := h.sendGroup("invented hello", "client-invented-1", bobIG, carolIG)
+	if err != nil {
+		t.Fatalf("SendToGroup: %v", err)
+	}
+	if armed.Load() {
+		t.Fatalf("the create never waited in the pace")
+	}
+	if got := h.m.count("CreateGroup"); got != 0 {
+		t.Errorf("CreateGroup asked %d times during a hold", got)
+	}
+	if st := h.g.SendState(id); st.State != network.SendFailed || st.Kind != wire.NewChatHold {
+		t.Errorf("the send is %+v, want failed newChatHold", st)
+	}
+	v, _, _ := h.st.NetworkValue(Name, "ng.day")
+	if _, count, _ := strings.Cut(v, "\n"); count != "0" {
+		t.Errorf("ng.day is %q, want the count given back", v)
+	}
+}
+
+// sleepHook is a clock that runs on before every sleep.
+type sleepHook struct {
+	*fakeClock
+	on func()
+}
+
+func (c sleepHook) Sleep(ctx context.Context, d time.Duration) error {
+	c.on()
+	return c.fakeClock.Sleep(ctx, d)
+}
+
+// M2: a send that can't be moved onto the group Meta made ends failed (the
+// group is stored and found), never unknown.
+func TestASendThatCantMoveOntoItsGroupFails(t *testing.T) {
+	h := groupHarness(t, withNewGroups)
+	h.g.moveOnto = func(string, string, []byte) error { return errors.New("invented store failure") }
+	id, _, err := h.sendGroup("invented hello", "client-invented-1", bobIG, carolIG)
+	if err != nil {
+		t.Fatalf("SendToGroup: %v", err)
+	}
+	if st := h.g.SendState(id); st.State != network.SendFailed {
+		t.Errorf("the send is %+v, want failed", st)
+	}
+	if got := h.m.count("SendMessage"); got != 0 {
+		t.Errorf("%d messages sent", got)
+	}
+	if chat, ok := h.groupWith(bobIG, carolIG); !ok || chat != madeGroupChat(1) {
+		t.Errorf("groupWith = %q, %v; want the group made", chat, ok)
 	}
 }
 

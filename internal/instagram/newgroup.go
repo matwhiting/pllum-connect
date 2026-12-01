@@ -3,8 +3,6 @@ package instagram
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -44,15 +42,19 @@ import (
 // takes the message as an ordinary send, its counts given back; a hold
 // begun since asks nothing.
 //
-// Nothing is asked twice. Meta refusing the group or its first message
-// fails the send refused and holds new chats and groups a day; a pushback
-// has held them already, with Messenger's (queuePushedBack). An answer that
-// may have reached Meta, or one that names no thread the helper can read,
-// is unknown, never asked again. A group whose first message fails stays
-// stored and named by sendStatus; trying again is a send into it by its
-// chat ID. A group that never reached Meta (the pace or the connection
-// stopped it first) fails with nothing held, its counts given back, and
-// its key may make it again.
+// Nothing is asked twice: the library asks the create once (NoRetry,
+// writes.go), and the job asks it once, re-reading the hold once its turn
+// in the pace has come. Meta refusing the group or its first message fails
+// the send refused and holds new chats and groups a day; a pushback has
+// held them already, with Messenger's (queuePushedBack). An answer that may
+// have reached Meta (anything once the request may have left the Mac), or
+// one that names no thread the helper can read, is unknown, never asked
+// again. A group whose first message fails stays stored and named by
+// sendStatus; trying again is a send into it by its chat ID. A group that
+// never reached Meta (a hold, the pace or the run stopped it first, or the
+// library's one try never made its connection) fails with nothing held,
+// its counts given back, and its key may make it again; a first message
+// whose connection was never made likewise fails offline, holding nothing.
 
 // newGroupPrefix starts the chat a new group's send is kept under until
 // Meta has made the group: newgroup:<the message's threading ID>. It is no
@@ -323,20 +325,29 @@ func (g *Instagram) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 		g.fail(id, wire.Internal) // never asked
 		return
 	}
+	// The hold is read again once its turn in the pace has come, right
+	// before the ask: a pushback on either Meta network during the wait
+	// stops it. The library asks the create once (NoRetry, writes.go).
 	var resp *slidetypes.CreateGroupResponse
-	ran, raw, err := g.ask(ctx, gen, func(ctx context.Context) (err error) {
+	held := false
+	ran, raw, err := g.askWhen(ctx, gen, func() bool { held = g.newChats.Held(); return !held }, func(ctx context.Context) (err error) {
 		resp, err = cli.CreateGroup(ctx, &slidetypes.CreateGroupRequest{RecipientFBIDs: gr.FBIDs, OfflineThreadingID: gr.OTID})
 		return err
 	})
 	switch {
 	case err == nil:
 	case !ran || neverReached(raw):
-		// Nothing reached Meta (the pace, the run or the connection stopped
-		// it first): nothing held, the counts given back, and the key may
-		// make it again once its mark is taken off. If that can't be kept,
-		// it stays marked asked: never asked again.
+		// Nothing reached Meta (a hold begun during the wait, the pace, the
+		// run, or a connection never made on the library's one try):
+		// nothing held, the counts given back, and the key may make it again
+		// once its mark is taken off. If that can't be kept, it stays
+		// marked asked: never asked again. Anything that may have left the
+		// Mac is unsure, below.
 		kind := wire.Offline
-		if !ran {
+		switch {
+		case !ran && held:
+			kind = wire.NewChatHold
+		case !ran:
 			kind = wire.KindOf(err)
 		}
 		if g.markGroupAsked(id, false) {
@@ -373,9 +384,11 @@ func (g *Instagram) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 	}
 	g.storeNewGroup(chat, gr.Members)
 	body, err := json.Marshal(req)
-	if err != nil || g.st.SetOutgoingChat(Name, id, chat, body) != nil {
-		// The group is made and stored; the send can't be kept on it.
-		_ = g.st.SetOutgoingState(Name, id, store.OutUnknown, "")
+	if err != nil || g.moveOnto(id, chat, body) != nil {
+		// The group is made and stored (groupWith finds it); the send can't
+		// be kept on it, and nothing of it was sent: failed, and a send
+		// into the group is the way to try again.
+		g.fail(id, wire.Internal)
 		g.changed()
 		return
 	}
@@ -391,6 +404,12 @@ func (g *Instagram) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 		// It may have reached Meta: never asked again. Its echo may still
 		// settle it.
 		_ = g.st.SetOutgoingState(Name, id, store.OutUnknown, "")
+		return
+	case ran && neverReached(raw):
+		// Its connection was never made (the send mutation is asked once):
+		// as for the create, failed offline and nothing held. The group
+		// stays.
+		g.fail(id, wire.Offline)
 		return
 	default:
 		// The group stays (sendStatus names it); trying again is a send
@@ -412,13 +431,6 @@ func (g *Instagram) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 func (g *Instagram) markGroupAsked(id string, asked bool) bool {
 	b, err := json.Marshal(sendProgress{GroupAsked: asked}) // "{}" when not
 	return err == nil && g.st.SetOutgoingMessage(Name, id, b) == nil
-}
-
-// neverReached reports whether a failed request never reached Meta: the
-// connection was never made (a dial failure).
-func neverReached(err error) bool {
-	var op *net.OpError
-	return errors.As(err, &op) && op.Op == "dial"
 }
 
 // groupChatOf is the chat a CreateGroup answer names: its thread key, which
