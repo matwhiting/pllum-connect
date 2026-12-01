@@ -530,3 +530,65 @@ func TestOnlySearchPeopleAsksSearchUsers(t *testing.T) {
 		t.Errorf("igWriter can search")
 	}
 }
+
+// Ruling 7: a Meta pushback met while search was off wrote only the queue's
+// and new chats' holds; search turned on within the day asks nothing.
+func TestAPushbackBeforeSearchWasOnHoldsSearch(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "connect")
+	h := openHarness(t, dir, nil, withNewChats, withQueue)
+	pushed := h.clock.Now()
+	h.g.HoldQueue(wire.RateLimited) // Messenger's pushback, or this network's
+	h.notHeld("ps.hold")
+	m := h.m
+	h.close()
+
+	h2 := openHarness(t, dir, m, withPeopleSearch)
+	h2.login(validSession())
+	_ = h2.m.dispatch(&slidetypes.Connected{})
+	h2.clock.Advance(time.Hour)
+	n := h2.m.mark()
+	_, err := h2.search(searchQuery)
+	if wire.KindOf(err) != wire.SearchLimit {
+		t.Fatalf("a search during the network's hold gave %v, want searchLimit", err)
+	}
+	if until := wire.UntilOf(err); until == nil || time.UnixMilli(*until).Before(pushed.Add(24*time.Hour-time.Minute)) {
+		t.Errorf("held until %v, want the network's hold's end", until)
+	}
+	if got := h2.m.namesSince(n); len(got) != 0 {
+		t.Errorf("asked %v during the network's hold", got)
+	}
+	if l := h2.searchesLeft(); l.Hour != 0 || l.Day != 0 {
+		t.Errorf("left %+v during the network's hold, want none", l)
+	}
+}
+
+// Ruling 7: a suspension or an ended session that comes as a redirect (the
+// library wraps it as a failed request) is answered as its kind, counted
+// refused, never unclear.
+func TestARedirectPushbackIsItsKind(t *testing.T) {
+	redirected := func(typ error) error {
+		return fmt.Errorf("%w: %w", httpclient.ErrRequestFailed,
+			&url.Error{Op: "Post", URL: "https://meta.invalid/api/graphql/", Err: httpclient.RedirectedError{Type: typ, URL: "https://meta.invalid/accounts/suspended/"}})
+	}
+	for _, typ := range []error{httpclient.ErrAccountSuspended, httpclient.ErrTokenInvalidated} {
+		t.Run(typ.Error(), func(t *testing.T) {
+			h := searchHarness(t, withPeopleSearch)
+			h.m.setErr("SearchUsers", redirected(typ))
+			pushed := h.clock.Now()
+			_, err := h.search(searchQuery)
+			if k := wire.KindOf(err); k == wire.Unclear || k != wire.NotConnected {
+				t.Errorf("the search gave %v, want notConnected (the session's kind)", err)
+			}
+			v, _, _ := h.st.NetworkValue(Name, "ps.hold")
+			ms, _, _ := strings.Cut(v, "\n")
+			until, _ := strconv.ParseInt(ms, 10, 64)
+			if time.UnixMilli(until).Before(pushed.Add(24*time.Hour - time.Minute)) {
+				t.Errorf("ps.hold is %q, want a day ahead", v)
+			}
+			b, _ := os.ReadFile(filepath.Join(h.dir, Name, diag.FileName))
+			if !strings.Contains(string(b), "people search: 1 asked, 1 refused, 0 unclear") {
+				t.Errorf("the day line is not refused: %q", b)
+			}
+		})
+	}
+}

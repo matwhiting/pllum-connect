@@ -3,6 +3,7 @@ package network
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -369,4 +370,76 @@ func TestSearchesWriteTheDayLine(t *testing.T) {
 	}
 	// Without a folder, nothing is written and nothing breaks.
 	(&Searches{Values: NewValues(st, "messenger"), Clock: clock}).Noted(SearchAnswered)
+}
+
+// Ruling 7: a search goes only when none of the network's day-long holds
+// is in force: its searches', its new chats' and groups' (nc.hold), or its
+// history queue's (hq.hold), whichever feature wrote it, so a pushback met
+// before search was on holds it too.
+func TestAnyNetworkHoldHoldsSearches(t *testing.T) {
+	start := time.Date(2026, 6, 10, 9, 0, 0, 0, time.Local)
+	for _, key := range []string{newChatHoldKey, holdKey, searchHoldKey} {
+		st := openNewChatsStore(t)
+		clock := testkit.NewClock(start)
+		s := searchesOn(st, clock)
+		until := start.Add(20 * time.Hour)
+		if err := s.Values.Put(key, strconv.FormatInt(until.UnixMilli(), 10)+"\n"+string(wire.RateLimited)); err != nil {
+			t.Fatal(err)
+		}
+		if !s.Held() {
+			t.Errorf("%s: not Held", key)
+		}
+		wantLeft(t, key, s, 0, 0, until)
+		_, err := s.Take()
+		wantLimit(t, key, err, until)
+		if v := s.Values.Get(searchHourKey); v != "" {
+			t.Errorf("%s: a held Take counted %q", key, v)
+		}
+		if until, held, err := NetworkHeld(s.Values, clock.Now()); err != nil || !held || !until.Equal(start.Add(20*time.Hour)) {
+			t.Errorf("%s: NetworkHeld = %v, %v, %v", key, until, held, err)
+		}
+		clock.Advance(20 * time.Hour)
+		if s.Held() {
+			t.Errorf("%s: still Held once it ended", key)
+		}
+		take(t, s, true)
+	}
+	// The latest of several holds is when searches may go again.
+	st := openNewChatsStore(t)
+	clock := testkit.NewClock(start)
+	s := searchesOn(st, clock)
+	_ = s.Values.Put(holdKey, strconv.FormatInt(start.Add(2*time.Hour).UnixMilli(), 10)+"\n"+string(wire.RateLimited))
+	_ = s.Values.Put(newChatHoldKey, strconv.FormatInt(start.Add(5*time.Hour).UnixMilli(), 10)+"\n"+string(wire.Refused))
+	wantLeft(t, "two holds", s, 0, 0, start.Add(5*time.Hour))
+	// Another feature's hold that can't be read holds a day from now, and
+	// is left for its owner to repair.
+	_ = s.Values.Put(holdKey, "garbled")
+	wantLeft(t, "an unreadable queue hold", s, 0, 0, start.Add(SearchHoldFor))
+	if v := s.Values.Get(holdKey); v != "garbled" {
+		t.Errorf("the queue's hold was rewritten to %q", v)
+	}
+}
+
+// Ruling 7: a phone number is 6 or more digits once everything that is
+// neither a letter nor a digit is passed over.
+func TestCleanQueryRefusesAnyNumberWithoutLetters(t *testing.T) {
+	for _, in := range []string{
+		"021,555,0199", "021_555_0199", "021*555*0199", "021·555·0199", "＋64 21 555 0199", "#021 555 0199",
+		"021~555~0199", "021'555'0199", "021:555:0199", "[021] 555 0199", "021 555 0199 ☎", "０２１５５５０１９９",
+	} {
+		if got, ok := CleanQuery(in); ok {
+			t.Errorf("CleanQuery(%q) = %q, want refused", in, got)
+		}
+	}
+	for in, want := range map[string]string{
+		"sam_lee":          "sam_lee",
+		"12,345":           "12,345",
+		"sam 021,555,0199": "sam 021,555,0199",
+		"Zoë 2026-12-02":   "Zoë 2026-12-02",
+		"r2d2_c3po":        "r2d2_c3po",
+	} {
+		if got, ok := CleanQuery(in); !ok || got != want {
+			t.Errorf("CleanQuery(%q) = %q, %v; want %q", in, got, ok, want)
+		}
+	}
 }

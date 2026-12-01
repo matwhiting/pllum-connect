@@ -209,6 +209,14 @@ func (s *Searches) read(now time.Time) (searchState, error) {
 		}
 	}
 
+	// The network's other day-long holds (Ruling 7): its queue's and its
+	// new chats' and groups', written whether or not search was on.
+	other, err := heldUntil(s.Values, now, holdKey, newChatHoldKey)
+	if err != nil {
+		return st, err
+	}
+	st.holdUntil = max(st.holdUntil, other)
+
 	hour, err := s.Values.Lookup(searchHourKey)
 	if err != nil {
 		return st, err
@@ -291,9 +299,9 @@ const (
 // CleanQuery is the query a people search sends, or false when none may
 // be sent for it: the text trimmed, each run of spaces inside it one space,
 // 2 to 64 code points, with no control character (a tab or a newline
-// included) and valid UTF-8. A phone number (6 or more digits, and
-// nothing else but spaces, "+", "(", ")", ".", "/", dashes of any kind and
-// invisible format characters) or anything with an email address in it (a
+// included) and valid UTF-8. A phone number (no letter, and 6 or more
+// digits once everything that is neither a letter nor a digit is passed
+// over) or anything with an email address in it (a
 // word with something before an "@" and a "." after it) is refused, as it
 // would hand the network a number or an address; a "@username" is fine.
 func CleanQuery(q string) (string, bool) {
@@ -316,18 +324,16 @@ func CleanQuery(q string) (string, bool) {
 }
 
 // looksLikePhone reports whether q is a phone number however it is
-// written: 6 or more digits, once its separators (spaces, "+", "(", ")",
-// ".", "/" and dashes of any kind) and invisible format characters (a
-// direction mark, a word joiner, a soft hyphen) are passed over, and
-// nothing else.
+// written: no letter, and 6 or more decimal digits (any script's) once
+// everything else (spaces, punctuation of any kind, symbols, invisible
+// format characters) is passed over.
 func looksLikePhone(q string) bool {
 	digits := 0
 	for _, r := range q {
 		switch {
 		case unicode.IsDigit(r):
 			digits++
-		case strings.ContainsRune(" +()./", r), unicode.Is(unicode.Pd, r), unicode.Is(unicode.Cf, r):
-		default:
+		case unicode.IsLetter(r):
 			return false
 		}
 	}
@@ -364,14 +370,13 @@ const searchSeenKey = "ps.seen"
 // that can't be read start the day over; a line that can't be written is
 // dropped (diagnostics never stop a search).
 func (s *Searches) Noted(o SearchOutcome) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.Dir == "" || s.Name == "" {
 		return
 	}
 	now := s.Clock.Now()
 	day := now.Local().Format(time.DateOnly)
 	var n [3]int // asked, refused, unclear
+	s.mu.Lock()
 	if f := strings.Split(s.Values.Get(searchSeenKey), "\n"); len(f) == 4 && f[0] == day {
 		for i := range n {
 			if v, err := strconv.Atoi(f[i+1]); err == nil && v >= 0 {
@@ -387,5 +392,52 @@ func (s *Searches) Noted(o SearchOutcome) {
 		n[2]++
 	}
 	_ = s.Values.Keep(searchSeenKey, day+"\n"+strconv.Itoa(n[0])+"\n"+strconv.Itoa(n[1])+"\n"+strconv.Itoa(n[2]))
+	s.mu.Unlock()
+	// Written outside the lock: a slow disk never holds up Take or Left.
 	diag.For(s.Dir, s.Name).Line(now, fmt.Sprintf(diag.SearchLine, n[0], n[1], n[2]))
+}
+
+// networkHoldKeys are every day-long hold a network keeps: its history
+// queue's, its new chats' and groups', and its people searches'.
+var networkHoldKeys = []string{holdKey, newChatHoldKey, searchHoldKey}
+
+// NetworkHeld reports whether any of the network's day-long holds is in
+// force at now (its history queue's, its new chats' and groups', its
+// searches'), whichever feature wrote it and whether or not that feature is
+// on now, and the latest of their ends. A hold that can't be read holds
+// SearchHoldFor from now (and is left for its owner to repair); a store
+// that can't be read is an error. Every network's people search asks
+// nothing while it holds (Searches reads it).
+func NetworkHeld(v *Values, now time.Time) (until time.Time, held bool, err error) {
+	ms, err := heldUntil(v, now, networkHoldKeys...)
+	if err != nil || ms == 0 {
+		return time.Time{}, false, err
+	}
+	return time.UnixMilli(ms), true, nil
+}
+
+// heldUntil is the latest end (Unix ms) of the holds kept under keys that
+// are in force at now, or 0 for none. One that can't be read holds
+// SearchHoldFor from now.
+func heldUntil(v *Values, now time.Time, keys ...string) (int64, error) {
+	nowMs := now.UnixMilli()
+	var latest int64
+	for _, key := range keys {
+		val, err := v.Lookup(key)
+		if err != nil {
+			return 0, err
+		}
+		if val == "" {
+			continue
+		}
+		ms, _, _ := strings.Cut(val, "\n")
+		until, err := strconv.ParseInt(ms, 10, 64)
+		if err != nil {
+			until = now.Add(SearchHoldFor).UnixMilli()
+		}
+		if until > nowMs && until > latest {
+			latest = until
+		}
+	}
+	return latest, nil
 }

@@ -18,8 +18,10 @@ import (
 // picker sends as he types a name, sent once (NoRetry, writes.go) and only
 // when Pllum asks (his click). It is counted first (network.Searches: one
 // at a time, SearchesPerHour an hour, SearchesPerDay a local day, none
-// while held), then asked through the pace, with the hold read again once
-// its turn has come. The library's one exception stays, as for every
+// while any of Instagram's day-long holds is in force: its searches', its
+// new chats' and groups', its history queue's, network.NetworkHeld), then
+// asked through the pace, with the holds read again once its turn has
+// come. The library's one exception stays, as for every
 // GraphQL request here: Meta's "please reload the page" answer (1357004)
 // reloads the inbox and asks once more (Meta refused the first). No
 // picture or profile is fetched.
@@ -109,6 +111,13 @@ func (g *Instagram) SearchPeople(ctx context.Context, query string) ([]network.F
 	case err == nil:
 		g.searches.Noted(network.SearchAnswered)
 		return g.found(resp), nil
+	case pushback(raw):
+		// Before unsure: a suspension or an ended session can come as a
+		// redirect the library wraps as a failed request, and is its kind.
+		// The request's pushedBack has held Instagram's and Messenger's
+		// searches, new chats and queues (queuePushedBack).
+		g.searches.Noted(network.SearchRefused)
+		return nil, err
 	case neverReached(raw):
 		// The library's one try never made its connection: nothing reached
 		// Meta, so the count is given back.
@@ -118,11 +127,6 @@ func (g *Instagram) SearchPeople(ctx context.Context, query string) ([]network.F
 		// It may have reached Meta: counted, never asked again.
 		g.searches.Noted(network.SearchUnclear)
 		return nil, errUnclear
-	case pushback(raw):
-		// The request's pushedBack has held Instagram's and Messenger's
-		// searches, new chats and queues (queuePushedBack).
-		g.searches.Noted(network.SearchRefused)
-		return nil, err
 	default:
 		g.searches.Noted(network.SearchRefused)
 		g.searches.Hold(wire.Refused)
