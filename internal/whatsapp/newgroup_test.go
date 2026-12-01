@@ -451,6 +451,53 @@ func TestARepeatedGroupIsTheSameSend(t *testing.T) {
 	r.counts(network.WhatsAppNewGroupsPerDay-1, network.WhatsAppNewChatsPerDay-1)
 }
 
+// Two sends under two keys to the same new people, the second kept while
+// the first group is still being made: the second job finds the group the
+// first made and goes into it. One group, two messages, one count.
+func TestTwoKeysToTheSameNewPeopleMakeOneGroup(t *testing.T) {
+	r, c := groupRig(t)
+	made := madeGroupJID(1)
+	block := make(chan struct{})
+	c.with(func() { c.createBlock = block })
+	id1, _ := r.sendToGroup(groupOf(groupName, aliceJID, bobJID), "invented hello", "client-invented-two1")
+	eventually(t, "the first group to be asked for", func() bool { return len(c.createsMade()) == 1 })
+	id2, chat2 := r.sendToGroup(groupOf(groupName, aliceJID, bobJID), "invented again", "client-invented-two2")
+	if chat2 != "" || id2 == id1 {
+		t.Fatalf("the second send answered %q %q", id2, chat2)
+	}
+	c.with(func() { c.createBlock = nil })
+	close(block)
+	for _, id := range []string{id1, id2} {
+		if st := r.waitState(id, network.SendSent); st.ChatID != made.String() {
+			t.Errorf("send %s names chat %q, want the one group", id, st.ChatID)
+		}
+	}
+	if n := len(c.createsMade()); n != 1 {
+		t.Errorf("CreateGroup was asked %d times, want once", n)
+	}
+	sent := c.sentMessages()
+	if len(sent) != 2 || sent[0].to != made || sent[1].to != made {
+		t.Errorf("sent %v, want both messages into the one group", sent)
+	}
+	r.counts(network.WhatsAppNewGroupsPerDay-1, network.WhatsAppNewChatsPerDay-1)
+}
+
+// An answer that can't be read after the group was asked for may mean the
+// group was made: unknown, never asked again, and no hold (WhatsApp did
+// not refuse).
+func TestAnUnreadableAnswerIsUnknown(t *testing.T) {
+	r, c := groupRig(t)
+	c.with(func() {
+		c.createErr = &whatsmeow.ElementMissingError{Tag: "group", In: "response to create group query"}
+	})
+	id, _ := r.sendToGroup(groupOf(groupName, aliceJID, bobJID), "invented hello", "client-invented-g20")
+	if st := r.waitState(id, network.SendUnknown); st.Kind != "" {
+		t.Errorf("sendStatus = %+v, want unknown", st)
+	}
+	r.counts(network.WhatsAppNewGroupsPerDay-1, network.WhatsAppNewChatsPerDay-1)
+	neverAgain(t, r, c, id, "client-invented-g20")
+}
+
 func TestGroupsPastTheCapAskNothing(t *testing.T) {
 	t.Run("three a day", func(t *testing.T) {
 		r, c := groupRig(t)
@@ -518,6 +565,11 @@ func TestABadNameIsABadRequest(t *testing.T) {
 		{Group: groupOf(strings.Repeat("a", 26)), Text: "x", ClientID: "k"},
 		{Group: groupOf(strings.Repeat("é", 26)), Text: "x", ClientID: "k"},
 		{Group: groupOf("\xff\xfe"), Text: "x", ClientID: "k"},
+		{Group: groupOf("Invented\nCrew"), Text: "x", ClientID: "k"},
+		{Group: groupOf("Invented\r\nCrew"), Text: "x", ClientID: "k"},
+		{Group: groupOf("Invented\tCrew"), Text: "x", ClientID: "k"},
+		{Group: groupOf("Invented\x00Crew"), Text: "x", ClientID: "k"},
+		{Group: groupOf("Invented\u2028Crew"), Text: "x", ClientID: "k"},
 		// The rest of a group's request, checked here as at the server.
 		{Group: groupOf(groupName), Text: "x"},
 		{Group: groupOf(groupName), Text: " \n\t", ClientID: "k"},
@@ -548,6 +600,12 @@ func TestABadNameIsABadRequest(t *testing.T) {
 	r.waitState(id, network.SendSent)
 	if creates := c.createsMade(); len(creates) != 1 || creates[0].Name != ok25 {
 		t.Errorf("a 25-letter name was asked as %+v", creates)
+	}
+	// Spaces around a name are trimmed before it is counted and asked.
+	id, _ = r.sendToGroup(groupOf("  "+ok25+" ", aliceJID, erinJID), "invented hello", "client-invented-g21")
+	r.waitState(id, network.SendSent)
+	if creates := c.createsMade(); len(creates) != 2 || creates[1].Name != ok25 {
+		t.Errorf("a name with spaces around it was asked as %+v", creates)
 	}
 }
 

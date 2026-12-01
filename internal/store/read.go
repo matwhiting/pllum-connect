@@ -614,7 +614,9 @@ func (s *Store) OneToOneWith(network, id string) (chatID string, ok bool, err er
 // number) are that one person. Every participant must be held under one of
 // a member's IDs, and every member must be a different participant (or
 // several of their own rows): no member is missing, none stands for
-// another, and nobody else is in the group. ok is false when there is none.
+// another, and nobody else is in the group. Callers must give each member
+// only IDs of that one person: two people's IDs in one member's set would
+// let a group of both stand for one member. ok is false when there is none.
 // Nothing is capped: a held group of any size with exactly these people is
 // found.
 func (s *Store) GroupWith(network string, members [][]string) (chatID string, ok bool, err error) {

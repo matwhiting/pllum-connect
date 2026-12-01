@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"go.mau.fi/whatsmeow"
@@ -129,10 +130,18 @@ func (w *WhatsApp) memberIDs(jid types.JID) []string {
 	return out
 }
 
-// validGroupName reports whether name is a name WhatsApp takes: 1 to 25
-// characters of UTF-8, not only spaces.
+// validGroupName reports whether name, trimmed, is a name WhatsApp takes:
+// 1 to 25 characters of UTF-8 on one line, with no control characters.
 func validGroupName(name string) bool {
-	return utf8.ValidString(name) && strings.TrimSpace(name) != "" && utf8.RuneCountInString(name) <= maxGroupName
+	if !utf8.ValidString(name) || name == "" || utf8.RuneCountInString(name) > maxGroupName {
+		return false
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Zl, unicode.Zp) {
+			return false
+		}
+	}
+	return true
 }
 
 // SendToGroup sends m (text only) to the people m.Group names (see the top
@@ -146,7 +155,13 @@ func (w *WhatsApp) SendToGroup(ctx context.Context, m network.Outgoing) (string,
 	if !w.newGroups {
 		return "", "", errUnsupported
 	}
-	if m.Group == nil || m.ChatID != "" || m.To != nil || !m.Group.Valid() || !validGroupName(m.Group.Name) ||
+	if m.Group == nil {
+		return "", "", errBadRequest
+	}
+	g := *m.Group
+	g.Name = strings.TrimSpace(g.Name)
+	m.Group = &g
+	if m.ChatID != "" || m.To != nil || !m.Group.Valid() || !validGroupName(m.Group.Name) ||
 		m.ClientID == "" || strings.TrimSpace(m.Text) == "" || m.File != "" || m.ReplyTo != "" {
 		return "", "", errBadRequest
 	}
@@ -245,16 +260,19 @@ func inGroup(chat string) bool {
 
 // makeGroup is a new group's job before its message: CreateGroup asked
 // once, the group stored at once, and the send as it now is (into the
-// group, its message built). It answers an error, with the send settled,
-// when the message is not to go:
+// group, its message built). A group with exactly these people the store
+// already holds (made by an earlier job under another key) is not made
+// again: the send moves into it, its counts given back. It answers an
+// error, with the send settled, when the message is not to go:
 //   - without --new-groups (a send kept by a run that had it): failed
 //     unsupported, nothing asked;
 //   - asked before and never settled (a cut-off, a restart): unknown, never
 //     asked again;
 //   - the socket was down: failed offline, nothing asked;
-//   - no answer in time, or the connection cut off while waiting: unknown;
-//   - WhatsApp refused it: failed refused (rateLimited for a rate limit),
-//     and new chats and groups held a day;
+//   - no answer in time, the connection cut off while waiting, or an
+//     answer (or an error) that is not WhatsApp's refusal: unknown;
+//   - WhatsApp answered with an error: failed refused (rateLimited for a
+//     rate limit), and new chats and groups held a day;
 //   - nobody could be added: the group stored, failed refused, held a day.
 func (w *WhatsApp) makeGroup(ctx context.Context, cli waClient, o store.Outgoing, req sendRequest) (store.Outgoing, sendRequest, error) {
 	if !w.newGroups {
@@ -266,6 +284,7 @@ func (w *WhatsApp) makeGroup(ctx context.Context, cli waClient, o store.Outgoing
 		return o, req, errUnclear
 	}
 	participants := make([]types.JID, 0, len(req.Group.Members))
+	ids := make([][]string, 0, len(req.Group.Members))
 	for _, s := range req.Group.Members {
 		j, err := types.ParseJID(s)
 		if err != nil || !isPerson(j) {
@@ -273,6 +292,25 @@ func (w *WhatsApp) makeGroup(ctx context.Context, cli waClient, o store.Outgoing
 			return o, req, errInternal
 		}
 		participants = append(participants, j)
+		ids = append(ids, w.memberIDs(j))
+	}
+	// Made meanwhile (an earlier job, under another key, for the same
+	// people): this send goes into it, as an ordinary send counted nowhere.
+	// Jobs run one at a time, so an earlier one has stored its group by now.
+	if chat, ok, err := w.st.GroupWith(Name, ids); err != nil {
+		return o, req, errUnclear // nothing asked; tried again
+	} else if ok {
+		into := sendRequest{Text: req.Text, Kind: "text", ToGroup: true}
+		body, err := json.Marshal(into)
+		if err != nil {
+			return o, req, errInternal
+		}
+		if err := w.st.SetOutgoingChat(Name, o.ID, chat, body); err != nil {
+			return o, req, errUnclear // nothing asked; tried again
+		}
+		w.newChats.GiveGroup()
+		o.ChatID, o.Request = chat, body
+		return o, into, nil
 	}
 	b, err := proto.Marshal(&waE2E.Message{Conversation: proto.String(req.Text)})
 	if err != nil {
@@ -286,14 +324,18 @@ func (w *WhatsApp) makeGroup(ctx context.Context, cli waClient, o store.Outgoing
 	o.Message = b
 	info, err := cli.CreateGroup(ctx, whatsmeow.ReqCreateGroup{Name: req.Group.Name, Participants: participants})
 	if err != nil {
+		var iq *whatsmeow.IQError
 		switch {
 		case errors.Is(err, whatsmeow.ErrNotConnected):
 			w.fail(o.ID, wire.Offline)
 			return o, req, errOffline
-		case unclearSend(err):
+		case unclearSend(err) || !errors.As(err, &iq):
+			// No answer, or one that can't be read (the group may have
+			// been made): unknown, never asked again.
 			_ = w.st.SetOutgoingState(Name, o.ID, store.OutUnknown, "")
 			return o, req, errUnclear
 		}
+		// WhatsApp answered with an error: refused.
 		kind := wire.Refused
 		if errors.Is(err, whatsmeow.ErrIQRateOverLimit) {
 			kind = wire.RateLimited
