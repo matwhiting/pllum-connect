@@ -38,6 +38,34 @@ func (r Recipient) Valid() bool {
 	return true
 }
 
+// MaxGroupMembers is the most people besides him a new group starts with.
+// Finding a held group (GroupFinder) is not capped.
+const MaxGroupMembers = 10
+
+// NewGroup is several people a new message is for, as one group: 2 to
+// MaxGroupMembers members, each by one exact address, and a name where the
+// network takes one (empty for none; each network checks its own rule).
+type NewGroup struct {
+	Members []Recipient
+	Name    string
+}
+
+// Valid reports whether the group has 2 to MaxGroupMembers members, each
+// Valid and no two the same.
+func (g NewGroup) Valid() bool {
+	if len(g.Members) < 2 || len(g.Members) > MaxGroupMembers {
+		return false
+	}
+	seen := make(map[Recipient]bool, len(g.Members))
+	for _, m := range g.Members {
+		if !m.Valid() || seen[m] {
+			return false
+		}
+		seen[m] = true
+	}
+	return true
+}
+
 // How many new chats each network starts in a local day. Instagram's,
 // Messenger's and LinkedIn's start none without --new-chats.
 const (
@@ -47,23 +75,36 @@ const (
 	LinkedInNewChatsPerDay  = 3
 )
 
-// NewChatHoldFor is how long new chats wait after a refusal or a pushback.
+// How many new groups each network starts in a local day, only with
+// --new-groups. Each new group is also one of the day's new chats.
+const (
+	WhatsAppNewGroupsPerDay  = 3
+	InstagramNewGroupsPerDay = 2
+	MessengerNewGroupsPerDay = 2
+	LinkedInNewGroupsPerDay  = 1
+)
+
+// NewChatHoldFor is how long new chats and new groups wait after a refusal
+// or a pushback.
 const NewChatHoldFor = 24 * time.Hour
 
 // The values NewChats keeps in the network's Values.
 const (
 	newChatDayKey  = "nc.day"  // <YYYY-MM-DD>\n<new chats that local day>
+	newGroupDayKey = "ng.day"  // <YYYY-MM-DD>\n<new groups that local day>
 	newChatHoldKey = "nc.hold" // <until, Unix ms>\n<kind>
 )
 
-// NewChats gates a network's new chats: at most PerDay a local day, and
-// none for a day after a refusal or a pushback (Hold). Both are kept in the
-// network's values, so a restart keeps them. Its methods are safe from any
-// goroutine.
+// NewChats gates a network's new chats and new groups: at most PerDay new
+// chats and GroupsPerDay new groups a local day, each group also one of the
+// day's new chats, and none of either for a day after a refusal or a
+// pushback (Hold). All are kept in the network's values, so a restart keeps
+// them. Its methods are safe from any goroutine.
 type NewChats struct {
-	Values *Values
-	Clock  Clock
-	PerDay int
+	Values       *Values
+	Clock        Clock
+	PerDay       int
+	GroupsPerDay int // 0: no new groups
 
 	mu sync.Mutex
 }
@@ -88,7 +129,7 @@ func (n *NewChats) Take() error {
 	if held {
 		return errNewChatHold
 	}
-	day, count, err := n.day(now)
+	day, count, err := n.count(now, newChatDayKey, n.PerDay)
 	if err != nil {
 		return errNewChatsKey
 	}
@@ -101,17 +142,76 @@ func (n *NewChats) Take() error {
 	return nil
 }
 
+// TakeGroup counts one more new group today, and one more new chat with
+// it, before any request is made for it: newChatHold during a hold,
+// dailyCap once the day's groups or the day's new chats are used, and
+// internal when a count can't be read or kept (none of which counts
+// anything). The hold and both counts are read under one lock, and both
+// counts are kept before it answers.
+func (n *NewChats) TakeGroup() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	now := n.Clock.Now()
+	held, err := n.held(now)
+	if err != nil {
+		return errNewChatsKey
+	}
+	if held {
+		return errNewChatHold
+	}
+	day, chats, err := n.count(now, newChatDayKey, n.PerDay)
+	if err != nil {
+		return errNewChatsKey
+	}
+	_, groups, err := n.count(now, newGroupDayKey, n.GroupsPerDay)
+	if err != nil {
+		return errNewChatsKey
+	}
+	if groups >= n.GroupsPerDay || chats >= n.PerDay {
+		return errDailyCap
+	}
+	before := n.Values.Get(newChatDayKey)
+	if err := n.Values.Keep(newChatDayKey, day+"\n"+strconv.Itoa(chats+1)); err != nil {
+		return errNewChatsKey
+	}
+	if err := n.Values.Keep(newGroupDayKey, day+"\n"+strconv.Itoa(groups+1)); err != nil {
+		// The new chat is handed back; if even that fails, the day has one
+		// new chat fewer, which errs on the side of asking less.
+		_ = n.Values.Keep(newChatDayKey, before)
+		return errNewChatsKey
+	}
+	return nil
+}
+
 // Give hands back one new chat counted today by a Take that turned out not
 // to start one (the person's own one-to-one was found after all). A count
 // that can't be read, or that belongs to an earlier day, is left as it is.
 func (n *NewChats) Give() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	day, count, err := n.day(n.Clock.Now())
-	if err != nil || count <= 0 || count > n.PerDay {
-		return
+	n.give(n.Clock.Now(), newChatDayKey, n.PerDay)
+}
+
+// GiveGroup hands back one new group, and the new chat counted with it, by
+// a TakeGroup that turned out not to start one (his group with exactly
+// these people was found after all). Counts that can't be read, or that
+// belong to an earlier day, are left as they are.
+func (n *NewChats) GiveGroup() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	now := n.Clock.Now()
+	if n.give(now, newGroupDayKey, n.GroupsPerDay) {
+		n.give(now, newChatDayKey, n.PerDay)
 	}
-	_ = n.Values.Keep(newChatDayKey, day+"\n"+strconv.Itoa(count-1))
+}
+
+// give takes one off today's count under key, reporting whether it did.
+func (n *NewChats) give(now time.Time, key string, perDay int) bool {
+	day, count, err := n.count(now, key, perDay)
+	if err != nil || count <= 0 || count > perDay {
+		return false
+	}
+	return n.Values.Keep(key, day+"\n"+strconv.Itoa(count-1)) == nil
 }
 
 // Hold stops new chats for NewChatHoldFor from now, kept with kind.
@@ -130,11 +230,28 @@ func (n *NewChats) Left() int {
 	if held, err := n.held(now); err != nil || held {
 		return 0
 	}
-	_, count, err := n.day(now)
+	_, count, err := n.count(now, newChatDayKey, n.PerDay)
 	if err != nil {
 		return 0
 	}
 	return max(n.PerDay-count, 0)
+}
+
+// GroupsLeft is how many new groups today may still start by the day's
+// group count (0 during a hold). Each also needs one of the day's new
+// chats (Left), which it does not count.
+func (n *NewChats) GroupsLeft() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	now := n.Clock.Now()
+	if held, err := n.held(now); err != nil || held {
+		return 0
+	}
+	_, count, err := n.count(now, newGroupDayKey, n.GroupsPerDay)
+	if err != nil {
+		return 0
+	}
+	return max(n.GroupsPerDay-count, 0)
 }
 
 // held reports whether a kept hold is in force. One that can't be read
@@ -155,10 +272,11 @@ func (n *NewChats) held(now time.Time) (bool, error) {
 	return now.UnixMilli() < until, nil
 }
 
-// day is today's local date and how many new chats it has had.
-func (n *NewChats) day(now time.Time) (string, int, error) {
+// count is today's local date and the count kept under key for it (new
+// chats or new groups); an unreadable count is perDay, so none is left.
+func (n *NewChats) count(now time.Time, key string, perDay int) (string, int, error) {
 	today := now.Local().Format(time.DateOnly)
-	v, err := n.Values.Lookup(newChatDayKey)
+	v, err := n.Values.Lookup(key)
 	if err != nil {
 		return today, 0, err
 	}
@@ -168,7 +286,7 @@ func (n *NewChats) day(now time.Time) (string, int, error) {
 	}
 	count, err := strconv.Atoi(c)
 	if err != nil || count < 0 {
-		return today, n.PerDay, nil // unreadable: none left today
+		return today, perDay, nil // unreadable: none left today
 	}
 	return today, count, nil
 }

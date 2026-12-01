@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -603,4 +604,125 @@ func (s *Store) OneToOneWith(network, id string) (chatID string, ok bool, err er
 		return "", false, dbErr(err)
 	}
 	return chatID, true, nil
+}
+
+// GroupWith is the newest group the network holds with exactly these people
+// and him: a placed, writable chat of kind group whose participants other
+// than him number exactly len(members), each held under one of a different
+// member's IDs. A member is the IDs it may be held under (WhatsApp: its
+// number's JID and the LID it maps to); one member's IDs never stand for two
+// participants. ok is false when there is none. Nothing is capped: a held
+// group of any size with exactly these people is found.
+func (s *Store) GroupWith(network string, members [][]string) (chatID string, ok bool, err error) {
+	if err := s.ready(); err != nil {
+		return "", false, err
+	}
+	if network == "" || len(members) == 0 {
+		return "", false, errBadRequest
+	}
+	for _, ids := range members {
+		if len(ids) == 0 || slices.Contains(ids, "") {
+			return "", false, errBadRequest
+		}
+	}
+	// The candidates: groups with exactly as many others as members, holding
+	// the first member under one of its IDs, newest first.
+	first := members[0]
+	args := []any{len(members), network}
+	for _, id := range first {
+		args = append(args, id)
+	}
+	rows, err := s.db.Query(`SELECT c.chat_id FROM chats c
+			WHERE c.network = ?2 AND c.kind = 'group' AND c.placed = 1 AND c.read_only = 0
+				AND (SELECT count(*) FROM participants q WHERE q.network = c.network AND q.chat_id = c.chat_id
+					AND NOT q.is_self) = ?1
+				AND EXISTS (SELECT 1 FROM participants p WHERE p.network = c.network AND p.chat_id = c.chat_id
+					AND NOT p.is_self AND p.participant_id IN (?3`+strings.Repeat(", ?", len(first)-1)+`))
+			ORDER BY c.last_activity_ms DESC, c.rid DESC`, args...)
+	if err != nil {
+		return "", false, dbErr(err)
+	}
+	var candidates []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return "", false, dbErr(err)
+		}
+		candidates = append(candidates, id)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return "", false, dbErr(err)
+	}
+	for _, chat := range candidates {
+		others, err := s.others(network, chat)
+		if err != nil {
+			return "", false, dbErr(err)
+		}
+		if matchesExactly(others, members) {
+			return chat, true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// others are the IDs of a chat's participants other than him, all of them.
+func (s *Store) others(network, chat string) ([]string, error) {
+	rows, err := s.db.Query(`SELECT participant_id FROM participants
+			WHERE network = ? AND chat_id = ? AND NOT is_self`, network, chat)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// matchesExactly reports whether every participant can be paired with a
+// different member holding its ID, every member used once: a perfect
+// matching, found by augmenting paths (Kuhn's algorithm).
+func matchesExactly(participants []string, members [][]string) bool {
+	if len(participants) != len(members) {
+		return false
+	}
+	holds := make([]map[string]bool, len(members))
+	for i, ids := range members {
+		holds[i] = make(map[string]bool, len(ids))
+		for _, id := range ids {
+			holds[i][id] = true
+		}
+	}
+	owner := make([]int, len(members)) // the participant each member is paired with, or -1
+	for i := range owner {
+		owner[i] = -1
+	}
+	var pair func(p int, tried []bool) bool
+	pair = func(p int, tried []bool) bool {
+		for m := range members {
+			if tried[m] || !holds[m][participants[p]] {
+				continue
+			}
+			tried[m] = true
+			if owner[m] < 0 || pair(owner[m], tried) {
+				owner[m] = p
+				return true
+			}
+		}
+		return false
+	}
+	for p := range participants {
+		if !pair(p, make([]bool, len(members))) {
+			return false
+		}
+	}
+	return true
 }

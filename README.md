@@ -24,6 +24,8 @@ The data folder is made with mode 0700. Only one copy runs per folder: a second 
 
 `--new-chats instagram,messenger,linkedin` (any of the three, comma-separated) lets those networks start a one-to-one with his first message; none does without it, and any other name stops the start (exit code 2). Each network starts at most a few a local day (Instagram 5, Messenger 5, encrypted from the first message, LinkedIn 3), asks each once and never again, and stops starting them for 24 hours after any pushback (PROTOCOL.md, Additions). WhatsApp's new chats need no flag.
 
+`--new-groups whatsapp,instagram,messenger,linkedin` (any of them; each but WhatsApp also needs its name in `--new-chats`, else exit code 2) lets those networks start a group of 2 to 10 people with his first message, a few a local day, each also one of the day's new chats, held for 24 hours after any pushback; Messenger's name is accepted but starts no group in this version (PROTOCOL.md, Additions).
+
 `--gate` adds one hidden method, `gateCounts` (counts only), for Messenger's gate: the one sitting in which a Debug Pllum checks whether its encrypted chats can be read before Messenger is built out. With it, every Messenger sign-in lists every folder afresh (with no 365-day reach, so the counts include the oldest threads) and fetches no history. Pllum's own copy never passes it.
 
 ## Test

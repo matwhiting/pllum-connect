@@ -362,3 +362,60 @@ func TestAnOlderSchemaMigratesAndANewerIsOutdated(t *testing.T) {
 		t.Fatalf("a newer store gave %v, want outdated", err)
 	}
 }
+
+// GroupWith finds the newest writable group whose members other than him are
+// exactly those asked for, each by any of the IDs it may be held under.
+// Every ID here is invented.
+func TestGroupWithFindsExactlyThoseMembers(t *testing.T) {
+	s := openTest(t)
+	const (
+		a, b, c = "10000000001@s.whatsapp.net", "10000000002@s.whatsapp.net", "10000000003@s.whatsapp.net"
+		aLID    = "100000000000001@lid"
+	)
+	self := Participant{ID: "10000000009@s.whatsapp.net", IsSelf: true}
+	readOnly := true
+	for _, ch := range []ChatInfo{
+		{ID: "100000000000000001@g.us", Kind: "group", LastActivityMs: 10, Participants: []Participant{{ID: a}, {ID: b}, self}},
+		{ID: "100000000000000002@g.us", Kind: "group", LastActivityMs: 20, Participants: []Participant{{ID: a}, {ID: b}, {ID: c}, self}},
+		{ID: "100000000000000003@g.us", Kind: "group", LastActivityMs: 30, Participants: []Participant{{ID: a}, {ID: b}, self}},
+		{ID: "100000000000000004@g.us", Kind: "group", LastActivityMs: 40, ReadOnly: &readOnly, Participants: []Participant{{ID: a}, {ID: b}, self}},
+		{ID: a, Kind: "single", LastActivityMs: 50, Participants: []Participant{{ID: a}, self}},
+		// held under A's LID, with C: only a member given as A's LID finds it
+		{ID: "100000000000000005@g.us", Kind: "group", LastActivityMs: 5, Participants: []Participant{{ID: aLID}, {ID: c}, self}},
+	} {
+		if err := s.PutChat(net, ch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		members [][]string
+		want    string
+	}{
+		{[][]string{{a}, {b}}, "100000000000000003@g.us"},
+		{[][]string{{b}, {a}}, "100000000000000003@g.us"},
+		{[][]string{{a}, {b}, {c}}, "100000000000000002@g.us"},
+		{[][]string{{a}}, ""},
+		{[][]string{{a}, {c}}, ""},
+		{[][]string{{aLID, a}, {c}}, "100000000000000005@g.us"},
+		{[][]string{{a, aLID}, {b}}, "100000000000000003@g.us"},
+		// one member's IDs never stand for two participants
+		{[][]string{{a, b}, {c}}, ""},
+		{[][]string{{a}, {b}, {c}, {"10000000004@s.whatsapp.net"}}, ""},
+	} {
+		chat, ok, err := s.GroupWith(net, tc.members)
+		if err != nil {
+			t.Fatalf("GroupWith %v: %v", tc.members, err)
+		}
+		if chat != tc.want || ok != (tc.want != "") {
+			t.Errorf("GroupWith %v = %q, %v; want %q", tc.members, chat, ok, tc.want)
+		}
+	}
+	if _, ok, err := s.GroupWith("instagram", [][]string{{a}, {b}}); ok || err != nil {
+		t.Errorf("another network's group was found: %v, %v", ok, err)
+	}
+	for _, bad := range [][][]string{nil, {}, {{a}, {}}, {{a}, {""}}} {
+		if _, _, err := s.GroupWith(net, bad); wire.KindOf(err) != wire.BadRequest {
+			t.Errorf("GroupWith %v = %v, want badRequest", bad, err)
+		}
+	}
+}
