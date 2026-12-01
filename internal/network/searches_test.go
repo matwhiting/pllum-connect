@@ -247,7 +247,6 @@ func TestCleanQuery(t *testing.T) {
 		"Zoë":                   "Zoë",
 		"sam lee":               "sam lee",
 		"12345":                 "12345", // too few digits for a number
-		"sam 0215550199 lee":    "sam 0215550199 lee",
 		strings.Repeat("é", 64): strings.Repeat("é", 64),
 	} {
 		got, ok := CleanQuery(in)
@@ -322,11 +321,9 @@ func TestCleanQueryRefusesNumbersInAnyDress(t *testing.T) {
 		}
 	}
 	for in, want := range map[string]string{
-		"sam.lee":       "sam.lee",
-		"12.345":        "12.345", // five digits
-		"sam/lee":       "sam/lee",
-		"sam 021.555.0": "sam 021.555.0",
-		"v1.2.3.4.5.6":  "v1.2.3.4.5.6",
+		"sam.lee": "sam.lee",
+		"12.345":  "12.345", // five digits
+		"sam/lee": "sam/lee",
 	} {
 		if got, ok := CleanQuery(in); !ok || got != want {
 			t.Errorf("CleanQuery(%q) = %q, %v; want %q", in, got, ok, want)
@@ -432,14 +429,33 @@ func TestCleanQueryRefusesAnyNumberWithoutLetters(t *testing.T) {
 		}
 	}
 	for in, want := range map[string]string{
-		"sam_lee":          "sam_lee",
-		"12,345":           "12,345",
-		"sam 021,555,0199": "sam 021,555,0199",
-		"Zoë 2026-12-02":   "Zoë 2026-12-02",
-		"r2d2_c3po":        "r2d2_c3po",
+		"sam_lee":   "sam_lee",
+		"12,345":    "12,345",
+		"r2d2_c3po": "r2d2_c3po",
 	} {
 		if got, ok := CleanQuery(in); !ok || got != want {
 			t.Errorf("CleanQuery(%q) = %q, %v; want %q", in, got, ok, want)
+		}
+	}
+}
+
+// Ruling 7: a query holding a number anywhere is refused: any run of
+// characters with no letter in it (digits, spaces and any other
+// separators) that holds 6 or more digits.
+func TestCleanQueryRefusesANumberInsideWords(t *testing.T) {
+	for _, in := range []string{
+		"sam 021,555,0199", "021 555 0199 sam", "sam 0215550199 lee", "call sam on +64 21 555 0199",
+		"sam (021) 555-0199 lee", "sam 021.555.0", "v1.2.3.4.5.6", "Zoë 2026-12-02", "sam:021555", "sam０２１５５５",
+	} {
+		if got, ok := CleanQuery(in); ok {
+			t.Errorf("CleanQuery(%q) = %q, want refused", in, got)
+		}
+	}
+	for _, in := range []string{
+		"sam_lee", "12,345", "sam 12345", "r2d2_c3po", "sam 021 lee 5550", "agent 007", "flat 12 b 3456", "v1.2.3.4.5", "Zoë 2026",
+	} {
+		if got, ok := CleanQuery(in); !ok || got != in {
+			t.Errorf("CleanQuery(%q) = %q, %v; want it kept", in, got, ok)
 		}
 	}
 }

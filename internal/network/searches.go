@@ -299,11 +299,11 @@ const (
 // CleanQuery is the query a people search sends, or false when none may
 // be sent for it: the text trimmed, each run of spaces inside it one space,
 // 2 to 64 code points, with no control character (a tab or a newline
-// included) and valid UTF-8. A phone number (no letter, and 6 or more
-// digits once everything that is neither a letter nor a digit is passed
-// over) or anything with an email address in it (a
-// word with something before an "@" and a "." after it) is refused, as it
-// would hand the network a number or an address; a "@username" is fine.
+// included) and valid UTF-8. Anything holding a phone number (a run of
+// characters with no letter in it that holds 6 or more digits, whatever
+// separates them) or an email address (a word with something before an
+// "@" and a "." after it) is refused, as it would hand the network a
+// number or an address; a "@username" is fine.
 func CleanQuery(q string) (string, bool) {
 	if !utf8.ValidString(q) {
 		return "", false
@@ -323,21 +323,24 @@ func CleanQuery(q string) (string, bool) {
 	return clean, true
 }
 
-// looksLikePhone reports whether q is a phone number however it is
-// written: no letter, and 6 or more decimal digits (any script's) once
-// everything else (spaces, punctuation of any kind, symbols, invisible
-// format characters) is passed over.
+// looksLikePhone reports whether q holds a phone number anywhere, however
+// it is written: a run of characters with no letter in it (digits, spaces,
+// punctuation and symbols of any kind, invisible format characters) that
+// holds 6 or more decimal digits (any script's). A letter ends a run.
 func looksLikePhone(q string) bool {
 	digits := 0
 	for _, r := range q {
 		switch {
+		case unicode.IsLetter(r):
+			digits = 0
 		case unicode.IsDigit(r):
 			digits++
-		case unicode.IsLetter(r):
-			return false
+			if digits >= 6 {
+				return true
+			}
 		}
 	}
-	return digits >= 6
+	return false
 }
 
 func hasEmailAddress(q string) bool {
