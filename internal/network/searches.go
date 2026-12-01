@@ -1,0 +1,327 @@
+package network
+
+import (
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/matwhiting/pllum-connect/internal/wire"
+)
+
+// How many people searches each network makes, only with --people-search:
+// one at a time, at most SearchesPerHour in any rolling hour and
+// SearchesPerDay in a local day.
+const (
+	SearchesPerHour = 10
+	SearchesPerDay  = 30
+)
+
+// SearchHoldFor is how long a network's searches wait after it refused one
+// (or, through its queue's hold, pushed back).
+const SearchHoldFor = 24 * time.Hour
+
+// MaxSearchResults is the most people one search answers with, in the
+// network's order.
+const MaxSearchResults = 20
+
+// The values Searches keeps in the network's Values.
+const (
+	searchHourKey = "ps.hour" // the Unix ms of each search asked in the last hour, comma-separated
+	searchDayKey  = "ps.day"  // <YYYY-MM-DD>\n<searches that local day>
+	searchHoldKey = "ps.hold" // <until, Unix ms>\n<kind>
+)
+
+// Searches gates a network's people searches: one at a time, at most
+// SearchesPerHour in any rolling hour and SearchesPerDay a local day, and
+// none for SearchHoldFor after a Hold. The counts and the hold are kept in
+// the network's values, so a restart keeps them; one that can't be read
+// leaves none for its whole window (an hour, the day, a hold), then heals.
+// Only "one at a time" is in memory. Its methods are safe from any
+// goroutine. Searches never sees a query or a result.
+type Searches struct {
+	Values *Values
+	Clock  Clock
+
+	mu   sync.Mutex
+	busy bool
+}
+
+var (
+	errSearchBusy = &wire.Error{Kind: wire.SearchLimit}
+	errSearchKey  = &wire.Error{Kind: wire.Internal}
+)
+
+// Take counts one search, in the hour and in the day, before any request
+// is made for it. It refuses with searchLimit while another search runs
+// (with no untilMs), during a hold, or once the hour's or the day's are
+// used (with untilMs, when the next may go), and with internal when the
+// counts can't be read or kept; none of these counts anything. The hold
+// and both counts are read under one lock, and both counts are kept before
+// it answers.
+//
+// release must be called once the search is over: release(false) when its
+// request was never made (the pace refused it, there was no client), which
+// gives the count back; release(true) once it was asked, whatever came of
+// it, which keeps it. Either ends "one at a time"; a second call does
+// nothing.
+func (s *Searches) Take() (release func(asked bool), err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.busy {
+		return nil, errSearchBusy
+	}
+	now := s.Clock.Now()
+	st, err := s.read(now)
+	if err != nil {
+		return nil, errSearchKey
+	}
+	if left := st.left(now); !left.Until.IsZero() {
+		// A value that couldn't be read is kept as the full window it was
+		// read as, so it heals when that ends.
+		for key, v := range st.repair {
+			_ = s.Values.Keep(key, v)
+		}
+		ms := left.Until.UnixMilli()
+		return nil, &wire.Error{Kind: wire.SearchLimit, UntilMs: &ms}
+	}
+	ms := now.UnixMilli()
+	before := s.Values.Get(searchHourKey)
+	if err := s.Values.Keep(searchHourKey, joinMs(append(st.hour, ms))); err != nil {
+		return nil, errSearchKey
+	}
+	if err := s.Values.Keep(searchDayKey, st.day+"\n"+strconv.Itoa(st.count+1)); err != nil {
+		// The hour's count is handed back; if even that fails, the hour has
+		// one search more, which errs on the side of asking less.
+		_ = s.Values.Keep(searchHourKey, before)
+		return nil, errSearchKey
+	}
+	s.busy = true
+	var once sync.Once
+	return func(asked bool) {
+		once.Do(func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.busy = false
+			if !asked {
+				s.giveBack(ms, st.day)
+			}
+		})
+	}, nil
+}
+
+// giveBack takes the search Take counted at ms, on day, off both counts. A
+// count that can't be read, or a day that has passed, is left as it is.
+func (s *Searches) giveBack(ms int64, day string) {
+	now := s.Clock.Now()
+	st, err := s.read(now)
+	if err != nil {
+		return
+	}
+	if _, garbled := st.repair[searchHourKey]; !garbled {
+		if i := slices.Index(st.hour, ms); i >= 0 {
+			_ = s.Values.Keep(searchHourKey, joinMs(slices.Delete(st.hour, i, i+1)))
+		}
+	}
+	if _, garbled := st.repair[searchDayKey]; !garbled && st.day == day && st.count > 0 {
+		_ = s.Values.Keep(searchDayKey, day+"\n"+strconv.Itoa(st.count-1))
+	}
+}
+
+// Hold stops searches for SearchHoldFor from now, kept with kind.
+func (s *Searches) Hold(kind wire.Kind) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	until := s.Clock.Now().Add(SearchHoldFor)
+	_ = s.Values.Keep(searchHoldKey, strconv.FormatInt(until.UnixMilli(), 10)+"\n"+string(kind))
+}
+
+// Held reports whether searches are held now. A hold that can't be read
+// holds.
+func (s *Searches) Held() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, err := s.read(s.Clock.Now())
+	return err != nil || st.holdUntil > 0
+}
+
+// Left is how many searches may still go this hour and this local day (0
+// and 0 during a hold), and when the next may when none may now. Counts
+// that can't be read from the store leave 0 and 0.
+func (s *Searches) Left() SearchesLeft {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.Clock.Now()
+	st, err := s.read(now)
+	if err != nil {
+		return SearchesLeft{}
+	}
+	return st.left(now)
+}
+
+// searchState is what the kept values say at a time.
+type searchState struct {
+	hour      []int64 // the searches asked within the hour before it, oldest first
+	day       string  // its local date
+	count     int     // the searches asked that local day
+	holdUntil int64   // the hold's end (Unix ms) while one is in force, else 0
+	// repair holds each value that couldn't be read, as the full window it
+	// is read as: Take keeps it, so it heals when the window ends.
+	repair map[string]string
+}
+
+// read reads the kept values at now. A value that is there but can't be
+// read is read as a full window from now (the hour's searches all asked
+// now, the day's all asked, a hold begun now); a store that can't be read
+// is an error.
+func (s *Searches) read(now time.Time) (searchState, error) {
+	nowMs := now.UnixMilli()
+	st := searchState{day: now.Local().Format(time.DateOnly), repair: map[string]string{}}
+
+	hold, err := s.Values.Lookup(searchHoldKey)
+	if err != nil {
+		return st, err
+	}
+	if hold != "" {
+		ms, _, _ := strings.Cut(hold, "\n")
+		until, err := strconv.ParseInt(ms, 10, 64)
+		if err != nil {
+			until = now.Add(SearchHoldFor).UnixMilli()
+			st.repair[searchHoldKey] = strconv.FormatInt(until, 10) + "\n" + string(wire.Internal)
+		}
+		if nowMs < until {
+			st.holdUntil = until
+		}
+	}
+
+	hour, err := s.Values.Lookup(searchHourKey)
+	if err != nil {
+		return st, err
+	}
+	if hour != "" {
+		for _, f := range strings.Split(hour, ",") {
+			ms, err := strconv.ParseInt(f, 10, 64)
+			if err != nil {
+				st.hour = slices.Repeat([]int64{nowMs}, SearchesPerHour)
+				st.repair[searchHourKey] = joinMs(st.hour)
+				break
+			}
+			if nowMs-ms < time.Hour.Milliseconds() {
+				st.hour = append(st.hour, ms)
+			}
+		}
+		slices.Sort(st.hour)
+	}
+
+	day, err := s.Values.Lookup(searchDayKey)
+	if err != nil {
+		return st, err
+	}
+	if day != "" {
+		d, c, ok := strings.Cut(day, "\n")
+		_, derr := time.Parse(time.DateOnly, d)
+		count, cerr := strconv.Atoi(c)
+		switch {
+		case !ok || derr != nil || cerr != nil || count < 0:
+			st.count = SearchesPerDay
+			st.repair[searchDayKey] = st.day + "\n" + strconv.Itoa(SearchesPerDay)
+		case d == st.day:
+			st.count = count
+		}
+	}
+	return st, nil
+}
+
+// left is what st leaves at now. Until is set exactly when none may go:
+// the latest of the hold's end, the time enough of the hour's searches
+// fall out of it, and the next local midnight once the day's are used.
+func (st searchState) left(now time.Time) SearchesLeft {
+	l := SearchesLeft{
+		Hour: max(SearchesPerHour-len(st.hour), 0),
+		Day:  max(SearchesPerDay-st.count, 0),
+	}
+	if st.holdUntil > 0 {
+		l.Hour, l.Day = 0, 0
+		l.Until = time.UnixMilli(st.holdUntil)
+	}
+	if n := len(st.hour); n >= SearchesPerHour {
+		if t := time.UnixMilli(st.hour[n-SearchesPerHour]).Add(time.Hour); t.After(l.Until) {
+			l.Until = t
+		}
+	}
+	if st.count >= SearchesPerDay {
+		y, m, d := now.Local().Date()
+		if t := time.Date(y, m, d+1, 0, 0, 0, 0, time.Local); t.After(l.Until) {
+			l.Until = t
+		}
+	}
+	return l
+}
+
+func joinMs(ms []int64) string {
+	parts := make([]string, len(ms))
+	for i, m := range ms {
+		parts[i] = strconv.FormatInt(m, 10)
+	}
+	return strings.Join(parts, ",")
+}
+
+// MaxQueryLength is the most characters (Unicode code points) a cleaned
+// search query may have; MinQueryLength the fewest.
+const (
+	MinQueryLength = 2
+	MaxQueryLength = 64
+)
+
+// CleanQuery is the query a people search sends, or false when none may
+// be sent for it: the text trimmed, each run of spaces inside it one space,
+// 2 to 64 code points, with no control character (a tab or a newline
+// included) and valid UTF-8. A phone number (only digits, spaces, "+", "-",
+// "(" and ")", with 6 or more digits) or anything with an email address in
+// it (a word with something before an "@" and a "." after it) is refused,
+// as it would hand the network a number or an address; a "@username" is
+// fine.
+func CleanQuery(q string) (string, bool) {
+	if !utf8.ValidString(q) {
+		return "", false
+	}
+	for _, r := range q {
+		if unicode.IsControl(r) {
+			return "", false
+		}
+	}
+	clean := strings.Join(strings.Fields(q), " ")
+	if n := utf8.RuneCountInString(clean); n < MinQueryLength || n > MaxQueryLength {
+		return "", false
+	}
+	if looksLikePhone(clean) || hasEmailAddress(clean) {
+		return "", false
+	}
+	return clean, true
+}
+
+func looksLikePhone(q string) bool {
+	digits := 0
+	for _, r := range q {
+		switch {
+		case unicode.IsDigit(r):
+			digits++
+		case strings.ContainsRune(" +-()", r):
+		default:
+			return false
+		}
+	}
+	return digits >= 6
+}
+
+func hasEmailAddress(q string) bool {
+	for _, word := range strings.Split(q, " ") {
+		if local, domain, ok := strings.Cut(word, "@"); ok && local != "" && strings.Contains(domain, ".") {
+			return true
+		}
+	}
+	return false
+}

@@ -172,6 +172,14 @@ func startWith(t *testing.T, fake *fakeNetwork, open func(dir string, key [32]by
 func startNets(t *testing.T, mk func(emit network.Emit) []network.Network,
 	open func(dir string, key [32]byte) (*store.Store, error), now func() time.Time) *harness {
 	t.Helper()
+	return startNetsDeps(t, mk, open, now, nil)
+}
+
+// startNetsDeps is startNets with edit given the server's Deps to change
+// (the flags) before it starts.
+func startNetsDeps(t *testing.T, mk func(emit network.Emit) []network.Network,
+	open func(dir string, key [32]byte) (*store.Store, error), now func() time.Time, edit func(*Deps)) *harness {
+	t.Helper()
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	h := &harness{
@@ -195,6 +203,9 @@ func startNets(t *testing.T, mk func(emit network.Emit) []network.Network,
 		Networks: func(st *store.Store, dir string, key [32]byte, emit network.Emit) []network.Network {
 			return mk(emit)
 		},
+	}
+	if edit != nil {
+		edit(&deps)
 	}
 	go func() {
 		h.err = Serve(context.Background(), inR, outW, deps)

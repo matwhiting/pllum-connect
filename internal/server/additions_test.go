@@ -925,3 +925,186 @@ func TestSendStatusCarriesChatIDAndNotAdded(t *testing.T) {
 	r = result(t, h.call("d", "sendStatus", map[string]any{"messageID": "made-group"}))
 	wantKeys(t, "sendStatus", r, "state")
 }
+
+// searchNetwork is an instagram network with a people search. It records
+// every query it was asked and every time its searches left were read.
+type searchNetwork struct {
+	*fakeNetwork
+	mu      sync.Mutex
+	queries []string
+	lefts   int
+	found   []network.FoundPerson
+	err     error
+	left    network.SearchesLeft
+}
+
+func (n *searchNetwork) SearchPeople(ctx context.Context, query string) ([]network.FoundPerson, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.queries = append(n.queries, query)
+	return n.found, n.err
+}
+
+func (n *searchNetwork) SearchesLeft() network.SearchesLeft {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.lefts++
+	return n.left
+}
+
+func (n *searchNetwork) asked() ([]string, int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]string(nil), n.queries...), n.lefts
+}
+
+// startSearch starts the helper over a plain whatsapp network and an
+// instagram network with a people search, --people-search naming named.
+func startSearch(t *testing.T, named ...string) (*harness, *searchNetwork) {
+	t.Helper()
+	wa := &fakeNetwork{name: "whatsapp"}
+	ig := &searchNetwork{fakeNetwork: &fakeNetwork{name: "instagram"}}
+	h := startNetsDeps(t, func(emit network.Emit) []network.Network {
+		wa.rawEmit, wa.emit = emit, emit.For("whatsapp")
+		ig.rawEmit, ig.emit = emit, emit.For("instagram")
+		return []network.Network{wa, ig}
+	}, nil, nil, func(d *Deps) {
+		d.PeopleSearch = map[string]bool{}
+		for _, n := range named {
+			d.PeopleSearch[n] = true
+		}
+	})
+	result(t, h.hello())
+	return h, ig
+}
+
+func TestSearchPeopleAnswersItemsAndLeft(t *testing.T) {
+	h, ig := startSearch(t, "instagram")
+	ig.found = []network.FoundPerson{
+		{ID: "1000000001", Name: "Invented Person", Username: "invented.person", Detail: "Invented detail", Verified: true},
+		{ID: "1000000002", Name: "Another Invented"},
+	}
+	for i := range 21 {
+		ig.found = append(ig.found, network.FoundPerson{ID: fmt.Sprintf("20000000%02d", i), Name: "Invented Many"})
+	}
+	ig.left = network.SearchesLeft{Hour: 9, Day: 29}
+	r := result(t, igCall(h, "s1", "searchPeople", map[string]any{"query": "  sam   lee "}))
+	wantKeys(t, "searchPeople", r, "items", "left")
+	items, _ := r["items"].([]any)
+	if len(items) != network.MaxSearchResults {
+		t.Fatalf("searchPeople answered %d items, want %d at most", len(items), network.MaxSearchResults)
+	}
+	first, _ := items[0].(map[string]any)
+	wantKeys(t, "an item", first, "id", "name", "username", "detail", "verified")
+	if first["id"] != "1000000001" || first["name"] != "Invented Person" || first["username"] != "invented.person" ||
+		first["detail"] != "Invented detail" || first["verified"] != true {
+		t.Errorf("the first item is %v", first)
+	}
+	second, _ := items[1].(map[string]any)
+	wantKeys(t, "an item", second, "id", "name", "username", "detail", "verified")
+	if second["username"] != nil || second["detail"] != nil || second["verified"] != false {
+		t.Errorf("an item with no username or detail is %v, want both null", second)
+	}
+	left, _ := r["left"].(map[string]any)
+	wantKeys(t, "left", left, "hour", "day", "untilMs")
+	if left["hour"] != float64(9) || left["day"] != float64(29) || left["untilMs"] != nil {
+		t.Errorf("left is %v", left)
+	}
+	if queries, _ := ig.asked(); len(queries) != 1 || queries[0] != "sam lee" {
+		t.Errorf("the network was asked %q, want the cleaned query once", queries)
+	}
+
+	// No one found is an empty list, never null.
+	ig.mu.Lock()
+	ig.found = nil
+	ig.mu.Unlock()
+	r = result(t, igCall(h, "s2", "searchPeople", map[string]any{"query": "sam lee"}))
+	if items, ok := r["items"].([]any); !ok || len(items) != 0 {
+		t.Errorf("no one found answered items %v, want []", r["items"])
+	}
+}
+
+func TestABadQueryAsksNothing(t *testing.T) {
+	h, ig := startSearch(t, "instagram")
+	for i, p := range []map[string]any{
+		{}, {"query": 5}, {"query": "s"}, {"query": "+64 21 555 0199"}, {"query": "021-555-0199"},
+		{"query": "sam@x.example"}, {"query": "sam\tlee"}, {"query": strings.Repeat("a", 65)},
+	} {
+		if k := kindOf(t, igCall(h, fmt.Sprintf("b%d", i), "searchPeople", p)); k != string(wire.BadRequest) {
+			t.Errorf("searchPeople %v gave %s, want badRequest", p, k)
+		}
+	}
+	// Before anything else: even a network without search says badRequest.
+	if k := kindOf(t, h.call("bw", "searchPeople", map[string]any{"query": "s"})); k != string(wire.BadRequest) {
+		t.Errorf("a bad query on whatsapp gave %s, want badRequest", k)
+	}
+	if queries, lefts := ig.asked(); len(queries) != 0 || lefts != 0 {
+		t.Errorf("a bad query reached the network: %q, %d reads of searches left", queries, lefts)
+	}
+}
+
+func TestSearchOnANetworkWithoutItIsUnsupported(t *testing.T) {
+	// WhatsApp has no people search, flag or not.
+	h, _ := startSearch(t, "instagram", "whatsapp")
+	for _, method := range []string{"searchPeople", "searchesLeft"} {
+		if k := kindOf(t, h.call("w-"+method, method, map[string]any{"query": "sam lee"})); k != string(wire.Unsupported) {
+			t.Errorf("%s on whatsapp gave %s, want unsupported", method, k)
+		}
+	}
+	// A network --people-search doesn't name is unsupported, and asked
+	// nothing, though it could search.
+	h, ig := startSearch(t)
+	for _, method := range []string{"searchPeople", "searchesLeft"} {
+		if k := kindOf(t, igCall(h, "i-"+method, method, map[string]any{"query": "sam lee"})); k != string(wire.Unsupported) {
+			t.Errorf("%s on instagram without the flag gave %s, want unsupported", method, k)
+		}
+	}
+	if queries, lefts := ig.asked(); len(queries) != 0 || lefts != 0 {
+		t.Errorf("an unflagged network was asked %q and read %d times", queries, lefts)
+	}
+}
+
+func TestSearchesLeftSendsNothing(t *testing.T) {
+	h, ig := startSearch(t, "instagram")
+	until := time.Date(2026, 6, 11, 0, 0, 0, 0, time.Local)
+	ig.left = network.SearchesLeft{Hour: 4, Day: 0, Until: until}
+	r := result(t, igCall(h, "l1", "searchesLeft", nil))
+	wantKeys(t, "searchesLeft", r, "hour", "day", "untilMs")
+	if r["hour"] != float64(4) || r["day"] != float64(0) || r["untilMs"] != float64(until.UnixMilli()) {
+		t.Errorf("searchesLeft = %v", r)
+	}
+	if queries, lefts := ig.asked(); len(queries) != 0 || lefts != 1 {
+		t.Errorf("searchesLeft asked %q and read %d times, want no search and one read", queries, lefts)
+	}
+}
+
+func TestSearchLimitCarriesUntilMs(t *testing.T) {
+	h, ig := startSearch(t, "instagram")
+	ms := time.Date(2026, 6, 10, 10, 0, 0, 0, time.Local).UnixMilli()
+	for i, tc := range []struct {
+		err     error
+		kind    wire.Kind
+		untilMs any
+	}{
+		{&wire.Error{Kind: wire.SearchLimit, UntilMs: &ms}, wire.SearchLimit, float64(ms)},
+		{&wire.Error{Kind: wire.SearchLimit}, wire.SearchLimit, nil},
+		{&wire.Error{Kind: wire.Refused, UntilMs: &ms}, wire.Refused, nil}, // only searchLimit carries it
+	} {
+		ig.mu.Lock()
+		ig.err = tc.err
+		ig.mu.Unlock()
+		m := igCall(h, fmt.Sprintf("x%d", i), "searchPeople", map[string]any{"query": "sam lee"})
+		if k := kindOf(t, m); k != string(tc.kind) {
+			t.Errorf("%v gave %s", tc.err, k)
+		}
+		body := m["error"].(map[string]any)
+		if tc.untilMs == nil {
+			wantKeys(t, "the error", body, "kind")
+		} else {
+			wantKeys(t, "the error", body, "kind", "untilMs")
+			if body["untilMs"] != tc.untilMs {
+				t.Errorf("untilMs = %v, want %v", body["untilMs"], tc.untilMs)
+			}
+		}
+	}
+}

@@ -52,6 +52,10 @@ type Deps struct {
 	// Gate is true when the helper was started with --gate: only then is
 	// the hidden method `gateCounts` answered (network.Gate).
 	Gate bool
+	// PeopleSearch are the networks --people-search names: only these
+	// answer `searchPeople` and `searchesLeft` (network.PeopleSearcher);
+	// every other is unsupported, and asked nothing.
+	PeopleSearch map[string]bool
 }
 
 // olderEvery is the least time between two FetchOlder calls on one chat.
@@ -358,11 +362,15 @@ func (s *server) fail(id string, kind wire.Kind) {
 	s.out.write(wire.Response{ID: id, Error: &wire.ErrorBody{Kind: kind}})
 }
 
-// failWith answers with err's kind, and, for a wrong PIN, the tries left.
+// failWith answers with err's kind, and, for a wrong PIN, the tries left,
+// and for a search's limit, when another may go.
 func (s *server) failWith(id string, err error) {
 	body := &wire.ErrorBody{Kind: wire.KindOf(err)}
 	if n := wire.AttemptsOf(err); n != nil && *n >= 0 {
 		body.AttemptsRemaining = n
+	}
+	if ms := wire.UntilOf(err); ms != nil && *ms > 0 {
+		body.UntilMs = ms
 	}
 	s.out.write(wire.Response{ID: id, Error: body})
 }

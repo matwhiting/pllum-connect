@@ -35,6 +35,10 @@ func (s *server) ownMethod(name string) (handler, bool) {
 		return chatWith, true
 	case "groupWith":
 		return groupWith, true
+	case "searchPeople":
+		return s.searchPeople, true
+	case "searchesLeft":
+		return s.searchesLeft, true
 	case "gateCounts":
 		// hidden: it exists only when the helper is started with --gate
 		if s.deps.Gate {
@@ -339,4 +343,76 @@ func gateCounts(ctx context.Context, n network.Network, _ json.RawMessage) (any,
 		return nil, unsupported
 	}
 	return g.GateCounts(), nil
+}
+
+// searcher is n's people search, when --people-search names n and n has
+// one; else unsupported.
+func (s *server) searcher(n network.Network) (network.PeopleSearcher, error) {
+	ps, ok := n.(network.PeopleSearcher)
+	if !ok || !s.deps.PeopleSearch[n.Name()] {
+		return nil, unsupported
+	}
+	return ps, nil
+}
+
+// searchPeople asks the network one people search, as its own web app's
+// new-message typeahead does, and answers what it returned (at most
+// network.MaxSearchResults) and the searches left. A query CleanQuery
+// refuses is badRequest before anything else. The query and the people go
+// no further than this answer: nothing is kept or logged.
+func (s *server) searchPeople(ctx context.Context, n network.Network, params json.RawMessage) (any, error) {
+	var p struct {
+		Query *string `json:"query"`
+	}
+	if err := decode(params, &p); err != nil {
+		return nil, err
+	}
+	if p.Query == nil {
+		return nil, badRequest
+	}
+	query, ok := network.CleanQuery(*p.Query)
+	if !ok {
+		return nil, badRequest
+	}
+	ps, err := s.searcher(n)
+	if err != nil {
+		return nil, err
+	}
+	found, err := ps.SearchPeople(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	if len(found) > network.MaxSearchResults {
+		found = found[:network.MaxSearchResults]
+	}
+	items := make([]map[string]any, 0, len(found))
+	for _, f := range found {
+		items = append(items, map[string]any{
+			"id":       f.ID,
+			"name":     f.Name,
+			"username": nullable(f.Username),
+			"detail":   nullable(f.Detail),
+			"verified": f.Verified,
+		})
+	}
+	return map[string]any{"items": items, "left": leftResult(ps.SearchesLeft())}, nil
+}
+
+// searchesLeft answers the network's searches left, read from the store;
+// it sends nothing.
+func (s *server) searchesLeft(ctx context.Context, n network.Network, _ json.RawMessage) (any, error) {
+	ps, err := s.searcher(n)
+	if err != nil {
+		return nil, err
+	}
+	return leftResult(ps.SearchesLeft()), nil
+}
+
+// leftResult is a SearchesLeft on the wire: untilMs null when one may go now.
+func leftResult(l network.SearchesLeft) map[string]any {
+	var until any
+	if !l.Until.IsZero() {
+		until = l.Until.UnixMilli()
+	}
+	return map[string]any{"hour": l.Hour, "day": l.Day, "untilMs": until}
 }

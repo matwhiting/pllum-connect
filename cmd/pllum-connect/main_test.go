@@ -629,3 +629,86 @@ func groupsAnswer(t *testing.T, nets []network.Network, want func(name string) w
 	}
 	return tried
 }
+
+// askHelper runs the helper with args, says hello, sends each request line
+// (its id the line's index as "r<i>"), and returns each answer by id and
+// what it wrote on standard error.
+func askHelper(t *testing.T, bin string, args []string, requests ...string) (map[string]string, int) {
+	t.Helper()
+	cmd := exec.Command(bin, append([]string{"--data", filepath.Join(t.TempDir(), "connect")}, args...)...)
+	in := `{"id":"h","method":"hello","params":{"protocol":1,"storeKey":"` + testKeyHex + `","app":"0.0.1-test"}}` + "\n"
+	for i, r := range requests {
+		in += `{"id":"r` + string(rune('0'+i)) + `",` + r + "}\n"
+	}
+	cmd.Stdin = strings.NewReader(in)
+	var out, errOut bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("%v: the helper ended with %v", args, err)
+	}
+	answers := map[string]string{}
+	for _, line := range strings.Split(out.String(), "\n") {
+		for i := range requests {
+			id := `"id":"r` + string(rune('0'+i)) + `"`
+			if strings.Contains(line, id) {
+				answers["r"+string(rune('0'+i))] = line
+			}
+		}
+	}
+	return answers, errOut.Len()
+}
+
+// Without --people-search no network searches: searchPeople and
+// searchesLeft are unsupported on every one, and the flag names none.
+func TestPeopleSearchIsOffByDefault(t *testing.T) {
+	if names, ok := parsePeopleSearch(""); !ok || len(names) != 0 {
+		t.Errorf("no --people-search named %v, %v; want none", names, ok)
+	}
+	bin := buildHelper(t)
+	var requests []string
+	for _, n := range []string{"whatsapp", "instagram", "messenger", "linkedin"} {
+		requests = append(requests,
+			`"method":"searchPeople","params":{"network":"`+n+`","query":"sam lee"}`,
+			`"method":"searchesLeft","params":{"network":"`+n+`"}`)
+	}
+	answers, stderr := askHelper(t, bin, nil, requests...)
+	for i, r := range requests {
+		if a := answers["r"+string(rune('0'+i))]; !strings.Contains(a, `"kind":"unsupported"`) {
+			t.Errorf("without --people-search, %s answered %q, want unsupported", r, a)
+		}
+	}
+	if stderr != 0 {
+		t.Errorf("the helper wrote %d bytes to stderr, want none", stderr)
+	}
+}
+
+func TestUnknownPeopleSearchNetworkStopsTheStart(t *testing.T) {
+	for list, want := range map[string]bool{
+		"instagram": true, "instagram,messenger,linkedin": true, "messenger, linkedin": true, "": true,
+		"whatsapp": false, "instagram,email": false, "Instagram": false, "instagram,": false, ",": false, "imessage": false,
+	} {
+		names, ok := parsePeopleSearch(list)
+		if ok != want {
+			t.Errorf("--people-search %q accepted %v, want %v", list, ok, want)
+		}
+		if ok && list == "messenger, linkedin" && (len(names) != 2 || !names["messenger"] || !names["linkedin"]) {
+			t.Errorf("--people-search %q named %v", list, names)
+		}
+	}
+	bin := buildHelper(t)
+	cmd := exec.Command(bin, "--data", filepath.Join(t.TempDir(), "connect"), "--people-search", "instagram,messenger,linkedin")
+	cmd.Stdin = strings.NewReader("")
+	var errOut bytes.Buffer
+	cmd.Stderr = &errOut
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("--people-search instagram,messenger,linkedin ended with %v, want exit 0", err)
+	}
+	if errOut.Len() != 0 {
+		t.Errorf("the helper wrote %d bytes to stderr, want none", errOut.Len())
+	}
+	err := exec.Command(bin, "--data", filepath.Join(t.TempDir(), "connect"), "--people-search", "whatsapp").Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 2 {
+		t.Errorf("--people-search whatsapp ended with %v, want exit code 2", err)
+	}
+}
