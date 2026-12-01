@@ -222,6 +222,16 @@ func (n *NewChats) Hold(kind wire.Kind) {
 	_ = n.Values.Keep(newChatHoldKey, strconv.FormatInt(until.UnixMilli(), 10)+"\n"+string(kind))
 }
 
+// Held reports whether new chats and new groups are held now. A hold that
+// can't be read holds. A job kept before a hold began reads it here before
+// it asks anything.
+func (n *NewChats) Held() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	held, err := n.held(n.Clock.Now())
+	return held || err != nil
+}
+
 // Left is how many new chats today may still start (0 during a hold).
 func (n *NewChats) Left() int {
 	n.mu.Lock()

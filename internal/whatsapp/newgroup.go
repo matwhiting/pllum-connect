@@ -228,7 +228,7 @@ func (w *WhatsApp) SendToGroup(ctx context.Context, m network.Outgoing) (string,
 // repeatGroup answers a send to several people already kept under the
 // caller's key: done is true for every one of them except a new group that
 // failed before anything was asked (offline or not connected while it
-// waited), which makes a new send. A key naming a send to one person is a
+// waited, or held since it was kept), which makes a new send. A key naming a send to one person is a
 // bad request.
 func (w *WhatsApp) repeatGroup(client string) (id, chat string, done bool, err error) {
 	o, ok, err := w.st.OutgoingClient(Name, client)
@@ -241,7 +241,8 @@ func (w *WhatsApp) repeatGroup(client string) (id, chat string, done bool, err e
 	if o.Kind != outMessage || (req.Group == nil && !req.ToGroup && !inGroup(o.ChatID)) {
 		return "", "", false, errBadRequest
 	}
-	if waiting && o.State == store.OutFailed && (o.Fail == string(wire.Offline) || o.Fail == string(wire.NotConnected)) {
+	if waiting && o.State == store.OutFailed &&
+		(o.Fail == string(wire.Offline) || o.Fail == string(wire.NotConnected) || o.Fail == string(wire.NewChatHold)) {
 		return "", "", false, nil
 	}
 	if !waiting {
@@ -268,6 +269,8 @@ func inGroup(chat string) bool {
 //     unsupported, nothing asked;
 //   - asked before and never settled (a cut-off, a restart): unknown, never
 //     asked again;
+//   - held since it was kept: failed newChatHold, nothing asked, its counts
+//     given back;
 //   - the socket was down: failed offline, nothing asked;
 //   - no answer in time, the connection cut off while waiting, or an
 //     answer (or an error) that is not WhatsApp's refusal: unknown;
@@ -311,6 +314,13 @@ func (w *WhatsApp) makeGroup(ctx context.Context, cli waClient, o store.Outgoing
 		w.newChats.GiveGroup()
 		o.ChatID, o.Request = chat, body
 		return o, into, nil
+	}
+	// Held since it was kept (another group or new chat was refused): asked
+	// nothing, its counts given back.
+	if w.newChats.Held() {
+		w.newChats.GiveGroup()
+		w.fail(o.ID, wire.NewChatHold)
+		return o, req, &wire.Error{Kind: wire.NewChatHold}
 	}
 	b, err := proto.Marshal(&waE2E.Message{Conversation: proto.String(req.Text)})
 	if err != nil {

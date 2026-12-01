@@ -519,6 +519,13 @@ func (w *WhatsApp) sendOut(ctx context.Context, o store.Outgoing, resend bool) e
 		w.fail(o.ID, wire.NotOnNetwork)
 		return errNotOnNetwork
 	}
+	if req.NewChat && len(o.Message) == 0 && w.newChats.Held() {
+		// A new chat held since it was kept (another was refused): nothing
+		// sent, its count given back.
+		w.newChats.Give()
+		w.fail(o.ID, wire.NewChatHold)
+		return &wire.Error{Kind: wire.NewChatHold}
+	}
 	var m *waE2E.Message
 	var file []byte // the photo uploaded, kept so his own photo opens at once
 	if len(o.Message) > 0 {

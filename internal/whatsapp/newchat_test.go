@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -527,5 +528,33 @@ func TestABanOrALogOutHoldsNewChats(t *testing.T) {
 		if err := r.w.newChats.Take(); wire.KindOf(err) != wire.NewChatHold {
 			t.Errorf("after %T Take = %v, want newChatHold", ev, err)
 		}
+	}
+}
+
+// A new chat kept before WhatsApp refused another sends nothing: its job
+// finds the hold, ends failed newChatHold, and gives its count back.
+func TestAQueuedNewChatAfterARefusalSendsNothing(t *testing.T) {
+	r, c := newChatRig(t)
+	if err := r.w.device().Contacts.PutContactName(context.Background(), bobJID, "Bob", "Bob Example"); err != nil {
+		t.Fatal(err)
+	}
+	block := make(chan struct{})
+	c.with(func() { c.sendBlock = block })
+	id1, _ := r.sendTo(phoneTo(bobJID), "invented hello", "client-invented-q3")
+	eventually(t, "the first message to go", func() bool { return len(c.sentMessages()) == 1 })
+	id2, _ := r.sendTo(phoneTo(carolJID), "invented hello", "client-invented-q4")
+	c.with(func() { c.sendBlock, c.sendErr = nil, whatsmeow.ErrServerReturnedError })
+	close(block)
+	if st := r.waitState(id1, network.SendFailed); st.Kind != wire.Refused {
+		t.Fatalf("the first new chat is %+v, want failed refused", st)
+	}
+	if st := r.waitState(id2, network.SendFailed); st.Kind != wire.NewChatHold {
+		t.Errorf("the queued new chat is %+v, want failed newChatHold", st)
+	}
+	if n := len(c.sentMessages()); n != 1 {
+		t.Errorf("%d messages sent, want 1", n)
+	}
+	if v := r.w.newChats.Values.Get("nc.day"); !strings.HasSuffix(v, "\n1") {
+		t.Errorf("nc.day is %q, want the queued new chat's count given back", v)
 	}
 }

@@ -3,6 +3,7 @@ package whatsapp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -496,6 +497,44 @@ func TestAnUnreadableAnswerIsUnknown(t *testing.T) {
 	}
 	r.counts(network.WhatsAppNewGroupsPerDay-1, network.WhatsAppNewChatsPerDay-1)
 	neverAgain(t, r, c, id, "client-invented-g20")
+}
+
+// A local failure before anything is sent (the device's token or LID map
+// can't be read) is unknown too: never asked again, and no hold.
+func TestALocalFailureBeforeTheAskIsUnknown(t *testing.T) {
+	r, c := groupRig(t)
+	c.with(func() { c.createErr = errors.New("failed to get privacy token for participant: invented") })
+	id, _ := r.sendToGroup(groupOf(groupName, aliceJID, bobJID), "invented hello", "client-invented-g22")
+	r.waitState(id, network.SendUnknown)
+	r.counts(network.WhatsAppNewGroupsPerDay-1, network.WhatsAppNewChatsPerDay-1)
+	neverAgain(t, r, c, id, "client-invented-g22")
+}
+
+// A new group kept before WhatsApp refused another asks nothing: its job
+// finds the hold, ends failed newChatHold, and gives its counts back.
+func TestAQueuedGroupAfterARefusalAsksNothing(t *testing.T) {
+	r, c := groupRig(t)
+	block := make(chan struct{})
+	c.with(func() { c.createBlock = block })
+	id1, _ := r.sendToGroup(groupOf(groupName, aliceJID, bobJID), "invented hello", "client-invented-q1")
+	eventually(t, "the first group to be asked for", func() bool { return len(c.createsMade()) == 1 })
+	id2, _ := r.sendToGroup(groupOf(groupName, erinJID, frankJID), "invented hello", "client-invented-q2")
+	c.with(func() { c.createBlock, c.createErr = nil, &whatsmeow.IQError{Code: 403, Text: "forbidden"} })
+	close(block)
+	if st := r.waitState(id1, network.SendFailed); st.Kind != wire.Refused {
+		t.Fatalf("the first group is %+v, want failed refused", st)
+	}
+	if st := r.waitState(id2, network.SendFailed); st.Kind != wire.NewChatHold {
+		t.Errorf("the queued group is %+v, want failed newChatHold", st)
+	}
+	if n := len(c.createsMade()); n != 1 {
+		t.Errorf("CreateGroup was asked %d times, want once", n)
+	}
+	for key, want := range map[string]string{"ng.day": "\n1", "nc.day": "\n1"} {
+		if v := r.w.newChats.Values.Get(key); !strings.HasSuffix(v, want) {
+			t.Errorf("%s is %q, want the queued group's count given back", key, v)
+		}
+	}
 }
 
 func TestGroupsPastTheCapAskNothing(t *testing.T) {

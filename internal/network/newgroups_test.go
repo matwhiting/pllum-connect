@@ -163,3 +163,20 @@ func TestNewGroupValid(t *testing.T) {
 		t.Errorf("MaxGroupMembers = %d, want 10", MaxGroupMembers)
 	}
 }
+
+func TestHeldIsTheHold(t *testing.T) {
+	clock := testkit.NewClock(time.Date(2026, 6, 10, 9, 0, 0, 0, time.Local))
+	n := newChatsOn(t, openNewChatsStore(t), clock, 10)
+	if n.Held() {
+		t.Fatalf("a new count is held")
+	}
+	n.Hold(wire.Refused)
+	clock.Advance(23 * time.Hour)
+	if !n.Held() {
+		t.Errorf("23 h into a hold, Held is false")
+	}
+	clock.Advance(time.Hour)
+	if n.Held() {
+		t.Errorf("after 24 h, Held is true")
+	}
+}
