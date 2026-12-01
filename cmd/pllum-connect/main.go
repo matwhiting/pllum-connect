@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/matwhiting/pllum-connect/internal/instagram"
@@ -53,7 +54,14 @@ func run(args []string) int {
 	// --history-queue runs the background history queue on Instagram,
 	// Messenger and LinkedIn: off unless passed.
 	historyQueue := flags.Bool("history-queue", false, "run the background history queue")
+	// --new-chats lets the networks it names start a one-to-one with his
+	// first message: off for each unless named.
+	newChatsList := flags.String("new-chats", "", "the networks that may start new chats: instagram, messenger, linkedin")
 	if err := flags.Parse(args); err != nil || *data == "" || flags.NArg() != 0 {
+		return exitUsage
+	}
+	newChats, ok := parseNewChats(*newChatsList)
+	if !ok {
 		return exitUsage
 	}
 	dir, err := filepath.Abs(*data)
@@ -88,7 +96,7 @@ func run(args []string) int {
 			return store.Open(dir, key)
 		},
 		Networks: func(st *store.Store, dir string, key [32]byte, emit network.Emit) []network.Network {
-			return networks(st, dir, key, emit, *gate, *historyQueue)
+			return networks(st, dir, key, emit, options{gate: *gate, historyQueue: *historyQueue, newChats: newChats})
 		},
 		Gate: *gate,
 	}
@@ -98,21 +106,57 @@ func run(args []string) int {
 	return exitOK
 }
 
-// networks are the networks the helper runs. gate is --gate; historyQueue
-// (--history-queue) gives Instagram, Messenger and LinkedIn their
-// background history queue, which none runs without it.
-func networks(st *store.Store, dir string, key [32]byte, emit network.Emit, gate, historyQueue bool) []network.Network {
+// options are the flags that change which networks do what.
+type options struct {
+	gate         bool            // --gate: Messenger's gate
+	historyQueue bool            // --history-queue: Instagram's, Messenger's and LinkedIn's history queue
+	newChats     map[string]bool // --new-chats: the networks that may start a new chat
+}
+
+// newChatNetworks are the networks --new-chats may name. WhatsApp's new
+// chats need no flag.
+var newChatNetworks = map[string]bool{instagram.Name: true, messenger.Name: true, linkedin.Name: true}
+
+// parseNewChats reads --new-chats, a comma list of newChatNetworks (spaces
+// around a name allowed); ok is false for any other name, or an empty one
+// in a list.
+func parseNewChats(list string) (map[string]bool, bool) {
+	out := map[string]bool{}
+	if list == "" {
+		return out, true
+	}
+	for _, name := range strings.Split(list, ",") {
+		name = strings.TrimSpace(name)
+		if !newChatNetworks[name] {
+			return nil, false
+		}
+		out[name] = true
+	}
+	return out, true
+}
+
+// networks are the networks the helper runs. opts.gate is --gate;
+// opts.historyQueue (--history-queue) gives Instagram, Messenger and
+// LinkedIn their background history queue, which none runs without it;
+// opts.newChats (--new-chats) lets each network it names start new chats.
+func networks(st *store.Store, dir string, key [32]byte, emit network.Emit, opts options) []network.Network {
 	// One media folder, counted once, for every network.
 	media := mediacache.New(dir, key)
 	m := messenger.New(st, dir, key, emit.For(messenger.Name)).WithMedia(media)
-	if gate {
+	if opts.gate {
 		m.WithGate()
 	}
 	ig := instagram.New(st, dir, key, emit.For(instagram.Name)).WithMedia(media)
-	if historyQueue {
+	if opts.historyQueue {
 		m.WithHistoryQueue()
 		ig.WithHistoryQueue()
-		// Both are Meta's: a pushback on either holds both queues.
+	}
+	if opts.newChats[instagram.Name] {
+		ig.WithNewChats()
+	}
+	if opts.historyQueue || opts.newChats[instagram.Name] || opts.newChats[messenger.Name] {
+		// Both are Meta's: a pushback on either holds both queues and both
+		// networks' new chats.
 		ig.HoldWith(m)
 		m.HoldWith(ig)
 	}
@@ -120,7 +164,7 @@ func networks(st *store.Store, dir string, key [32]byte, emit network.Emit, gate
 		whatsapp.New(st, dir, key, emit.For(whatsapp.Name)).WithMedia(media),
 		ig,
 		m,
-		linkedin.New(st, dir, key, emit.For(linkedin.Name), linkedin.Options{Media: media, HistoryQueue: historyQueue}),
+		linkedin.New(st, dir, key, emit.For(linkedin.Name), linkedin.Options{Media: media, HistoryQueue: opts.historyQueue}),
 	}
 }
 

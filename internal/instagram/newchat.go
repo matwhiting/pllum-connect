@@ -1,0 +1,301 @@
+package instagram
+
+import (
+	"context"
+	"encoding/json"
+	"strconv"
+	"strings"
+
+	"go.mau.fi/mautrix-meta/pkg/instameow"
+	"go.mau.fi/mautrix-meta/pkg/instameow/slidetypes"
+	"go.mau.fi/mautrix-meta/pkg/messagix/methods"
+
+	"github.com/matwhiting/pllum-connect/internal/meta"
+	"github.com/matwhiting/pllum-connect/internal/network"
+	"github.com/matwhiting/pllum-connect/internal/store"
+	"github.com/matwhiting/pllum-connect/internal/wire"
+)
+
+// New chats: a one-to-one started with his first message, only with
+// WithNewChats (--new-chats instagram); without it `send` with `to` and
+// `chatWith` are unsupported.
+//
+// A person is named by their Instagram ID (the participant ID the store
+// gives them). A one-to-one's chat is its thread key, the other person's
+// FBID, so the person's FBID is looked up in the FBID → IGID map the
+// listings keep: a person no thread has listed can't be reached, and
+// nothing is asked for them.
+//
+// A send to a person whose one-to-one is held is an ordinary send in it,
+// counted nowhere. Otherwise it is a new chat: counted first (at most
+// network.InstagramNewChatsPerDay a local day, none during a hold), kept
+// in the outbox as any send, and sent in the background as one job through
+// the pace: FetchThreadID for the person's FBID (the route Instagram's web
+// inbox opens for a one-to-one), then the text send mutation into the
+// thread it names. Those two are the only requests a new chat makes. The
+// chat is stored only once Meta takes the message, so none is ever empty;
+// until then `send` answers no chat ID.
+//
+// Nothing is asked twice. A thread Meta does not name, or a send Meta
+// refuses, fails the send `refused` and holds new chats a day (as any Meta
+// pushback does, through queuePushedBack); an answer that may have reached
+// Meta is `unknown`, never asked again. A repeat under the caller's key
+// answers the send it made, whatever became of it.
+
+// WithNewChats lets the network start new chats (--new-chats instagram).
+// Call it before Start.
+func (g *Instagram) WithNewChats() *Instagram {
+	g.newChats = &network.NewChats{Values: g.values, Clock: networkClock{g}, PerDay: network.InstagramNewChatsPerDay}
+	return g
+}
+
+var (
+	_ network.ChatFinder    = (*Instagram)(nil)
+	_ network.NewChatSender = (*Instagram)(nil)
+)
+
+// ChatWith is the one-to-one the store holds with the person to names, by
+// their Instagram ID; it asks Meta nothing.
+func (g *Instagram) ChatWith(ctx context.Context, to network.Recipient) (string, bool, error) {
+	if g.newChats == nil {
+		return "", false, errUnsupported
+	}
+	if to.UserID == "" || to.Phone != "" {
+		return "", false, errBadRequest
+	}
+	fbid, ok, err := g.fbidOf(to.UserID)
+	if err != nil || !ok {
+		return "", false, err
+	}
+	return g.heldOneToOne(fbid)
+}
+
+// heldOneToOne is the one-to-one held with the person of this FBID.
+func (g *Instagram) heldOneToOne(fbid int64) (string, bool, error) {
+	chat, ok := g.st.ChatFor(Name, chatIDOf(fbid))
+	if !ok {
+		return "", false, nil
+	}
+	c, ok, err := g.st.Chat(Name, chat)
+	if err != nil {
+		return "", false, err
+	}
+	if !ok || c.Kind == "group" {
+		return "", false, nil
+	}
+	return chat, true, nil
+}
+
+// fbidOf is the FBID of the person with this Instagram ID, from the map
+// the listings keep ("user.<FBID>" → IGID); ok is false for a person no
+// thread has listed (or two FBIDs claim).
+func (g *Instagram) fbidOf(igid string) (int64, bool, error) {
+	name, ok, err := g.st.NetworkValueNamed(Name, "user.", igid)
+	if err != nil || !ok {
+		return 0, false, err
+	}
+	fbid, err := strconv.ParseInt(strings.TrimPrefix(name, "user."), 10, 64)
+	if err != nil || fbid <= 0 {
+		return 0, false, nil
+	}
+	return fbid, true, nil
+}
+
+// SendTo sends m (text only) to the person m.To names: into their held
+// one-to-one, else as a new chat (above). It answers the chat's ID once
+// the store holds the chat, else "".
+func (g *Instagram) SendTo(ctx context.Context, m network.Outgoing) (string, string, error) {
+	if g.newChats == nil {
+		return "", "", errUnsupported
+	}
+	if m.To == nil || m.ChatID != "" || m.To.UserID == "" || m.To.Phone != "" {
+		return "", "", errBadRequest
+	}
+	igid := m.To.UserID
+	g.ncmu.Lock()
+	defer g.ncmu.Unlock()
+	if id, chat, done, err := g.repeatTo(m.ClientID, igid); err != nil || done {
+		return id, chat, err
+	}
+	if err := g.writeGate(); err != nil {
+		return "", "", err
+	}
+	if m.Text == "" || m.File != "" || m.ReplyTo != "" {
+		return "", "", errBadRequest // a new chat's first message is text
+	}
+	fbid, ok, err := g.fbidOf(igid)
+	if err != nil {
+		return "", "", err
+	}
+	if !ok {
+		return "", "", errNotFound
+	}
+	if fbid == g.viewer() {
+		return "", "", errBadRequest
+	}
+	if chat, ok, err := g.heldOneToOne(fbid); err != nil {
+		return "", "", err
+	} else if ok {
+		m.ChatID, m.To = chat, nil
+		id, err := g.Send(ctx, m)
+		return id, chat, err
+	}
+	if m.ClientID != "" {
+		if _, used, err := g.st.OutgoingClient(Name, m.ClientID); err != nil {
+			return "", "", err
+		} else if used {
+			return "", "", errBadRequest // the key names an ordinary send elsewhere
+		}
+	}
+	if err := g.newChats.Take(); err != nil {
+		return "", "", err
+	}
+	otid := otidFor(m.ClientID)
+	if _, taken, err := g.st.Outgoing(Name, otidPrefix+itoa(otid)); err != nil {
+		return "", "", err
+	} else if taken {
+		otid = methods.GenerateEpochID() // the key's number is a done send's
+	}
+	body, err := json.Marshal(sendRequest{Text: m.Text, Kind: "text", OTID: itoa(otid), NewChat: true, Person: igid})
+	if err != nil {
+		return "", "", errInternal
+	}
+	id := otidPrefix + itoa(otid)
+	// No chat row yet: it is stored once Meta takes this message.
+	if err := g.st.PutOutgoing(Name, store.Outgoing{ID: id, ChatID: chatIDOf(fbid), Kind: outMessage, Client: m.ClientID,
+		MadeMs: g.clock.Now().UnixMilli(), Request: body}); err != nil {
+		if rid, chat, done, rerr := g.repeatTo(m.ClientID, igid); rerr == nil && done {
+			return rid, chat, nil // another call with this key kept it first
+		}
+		return "", "", err
+	}
+	g.outbox.Enqueue(id)
+	return id, "", nil
+}
+
+// repeatTo answers a new chat already kept under the caller's key: done is
+// true for one to answer again, whatever became of it (it is never sent
+// twice). A key naming an ordinary send is left to Send (done false), and
+// one naming another person's new chat is a bad request.
+func (g *Instagram) repeatTo(client, igid string) (id, chat string, done bool, err error) {
+	if client == "" {
+		return "", "", false, nil
+	}
+	o, ok, err := g.st.OutgoingClient(Name, client)
+	if err != nil || !ok {
+		return "", "", false, err
+	}
+	var req sendRequest
+	if o.Kind != outMessage || json.Unmarshal(o.Request, &req) != nil {
+		return "", "", false, errBadRequest
+	}
+	if !req.NewChat {
+		return "", "", false, nil
+	}
+	if req.Person != igid {
+		return "", "", false, errBadRequest
+	}
+	if held, ok := g.st.ChatFor(Name, o.ChatID); ok {
+		chat = held
+	}
+	return o.ID, chat, true, nil
+}
+
+// deliverNew sends a new chat's one message, if it is still sending:
+// FetchThreadID for the person's FBID, then the text into the thread it
+// names, each once, through the pace. The chat is stored only once Meta
+// takes the message.
+func (g *Instagram) deliverNew(id string, o store.Outgoing, req sendRequest) {
+	fbid, err := strconv.ParseInt(o.ChatID, 10, 64)
+	if err != nil || fbid <= 0 || req.Text == "" {
+		g.fail(id, wire.Internal)
+		return
+	}
+	ctx, cancel := g.writeCtx()
+	defer cancel()
+	gen, cli, w := g.writer()
+	if w == nil {
+		g.fail(id, wire.Refused) // never asked
+		return
+	}
+	var ids *instameow.ThreadIGIDs
+	ran, raw, err := g.ask(ctx, gen, func(ctx context.Context) (err error) {
+		ids, err = cli.FetchThreadID(ctx, fbid)
+		return err
+	})
+	if err != nil || ids == nil || ids.ShortID == "" || ids.LongID == "" {
+		// Nothing was sent. Meta not naming a thread for the person is a
+		// refusal, which holds new chats a day; a pushback has held them
+		// already (queuePushedBack).
+		if err == nil || ran && !pushback(raw) {
+			g.newChats.Hold(wire.Refused)
+		}
+		g.fail(id, wire.Refused)
+		return
+	}
+	var msg slidetypes.SentMessage
+	ran, raw, err = g.ask(ctx, gen, func(ctx context.Context) (err error) {
+		msg, err = sendText(ctx, w, ids.ShortID, req.OTID, req.Text, "")
+		return err
+	})
+	switch {
+	case err == nil:
+	case ran && unsure(raw):
+		// It may have reached Meta: never asked again. Its echo may
+		// still settle it.
+		_ = g.st.SetOutgoingState(Name, id, store.OutUnknown, "")
+		return
+	default:
+		if ran && !pushback(raw) {
+			g.newChats.Hold(wire.Refused)
+		}
+		g.fail(id, wire.Refused)
+		return
+	}
+	chat := o.ChatID
+	if err := g.storeNewChat(chat, req.Person, ids); err != nil {
+		// Sent, the chat not stored: it stays sending (and unknown after a
+		// restart), never sent again; the echo or the next listing stores
+		// the chat.
+		return
+	}
+	lineID := g.storeSent(chat, msg, req.Text, "text", "", nil)
+	g.settle(id, lineID)
+	g.changed()
+}
+
+// storeNewChat stores the one-to-one Meta took his first message in: the
+// chat (the person, named as the store already knows them, and him) and
+// its thread's IDs both ways.
+func (g *Instagram) storeNewChat(chat, igid string, ids *instameow.ThreadIGIDs) error {
+	person := store.Participant{ID: igid}
+	if p, ok := g.st.KnownParticipant(Name, igid); ok {
+		person = store.Participant{ID: igid, Name: p.Name, Handle: p.Handle}
+	}
+	parts := []store.Participant{person}
+	if self := g.self(); self != "" {
+		parts = append(parts, store.Participant{ID: self, IsSelf: true})
+	}
+	if err := g.st.PutChat(Name, store.ChatInfo{ID: chat, Kind: "single", Participants: parts,
+		LastActivityMs: g.clock.Now().UnixMilli()}); err != nil {
+		return err
+	}
+	_ = g.keep("route."+chat, ids.ShortID+"\n"+ids.LongID)
+	if _, ok := g.chatOfThread(ids.ShortID); !ok {
+		_ = g.keep("thread."+ids.ShortID, chat)
+	}
+	if _, ok := g.threadOfChat(chat); !ok {
+		_ = g.keep("igid."+chat, ids.ShortID)
+	}
+	return nil
+}
+
+// pushback reports whether a client error is Meta pushing back, which
+// request has already passed to queuePushedBack (and so held new chats).
+func pushback(err error) bool {
+	switch kindOf(err) {
+	case wire.Checkpoint, meta.ReconnectNeeded, meta.Banned, wire.RateLimited:
+		return true
+	}
+	return false
+}

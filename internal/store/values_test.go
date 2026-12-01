@@ -98,3 +98,46 @@ func TestSeenThroughMarksHisLinesUpToTheTime(t *testing.T) {
 		t.Errorf("a zero time was accepted")
 	}
 }
+
+func TestANetworkValueIsFoundByWhatItHolds(t *testing.T) {
+	s := openTest(t)
+	for name, v := range map[string]string{"user.1000011": "17840000000000011", "user.1000022": "17840000000000022",
+		"thread.1000033": "17840000000000011", "user.1000044": "17840000000000044", "user.1000045": "17840000000000044"} {
+		if err := s.PutNetworkValue("instagram", name, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.PutNetworkValue("messenger", "user.1000099", "17840000000000099"); err != nil {
+		t.Fatal(err)
+	}
+	if name, ok, err := s.NetworkValueNamed("instagram", "user.", "17840000000000011"); name != "user.1000011" || !ok || err != nil {
+		t.Errorf("NetworkValueNamed = %q, %v, %v; want user.1000011 (not thread.)", name, ok, err)
+	}
+	if _, ok, err := s.NetworkValueNamed("instagram", "user.", "17840000000000099"); ok || err != nil {
+		t.Errorf("another network's value was found: %v, %v", ok, err)
+	}
+	if _, ok, err := s.NetworkValueNamed("instagram", "user.", "17840000000000044"); ok || err != nil {
+		t.Errorf("a value two names hold was found: %v, %v", ok, err)
+	}
+	if _, _, err := s.NetworkValueNamed("instagram", "", "x"); err == nil {
+		t.Errorf("an empty prefix was read")
+	}
+}
+
+func TestAKnownParticipantIsFoundByID(t *testing.T) {
+	s := openTest(t)
+	if err := s.PutChat("instagram", ChatInfo{ID: "7700000000000001", Kind: "group", Participants: []Participant{
+		{ID: "17840000000000022", Name: "Bob Invented", Handle: "bob.invented"}, {ID: "17840000000000099", IsSelf: true},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := s.KnownParticipant("instagram", "17840000000000022"); !ok || p.Name != "Bob Invented" || p.Handle != "bob.invented" {
+		t.Errorf("KnownParticipant = %+v, %v", p, ok)
+	}
+	if _, ok := s.KnownParticipant("instagram", "17840000000000099"); ok {
+		t.Errorf("he was found as a participant")
+	}
+	if _, ok := s.KnownParticipant("messenger", "17840000000000022"); ok {
+		t.Errorf("another network's participant was found")
+	}
+}

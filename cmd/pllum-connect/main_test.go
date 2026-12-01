@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"github.com/matwhiting/pllum-connect/internal/messenger"
 	"github.com/matwhiting/pllum-connect/internal/network"
 	"github.com/matwhiting/pllum-connect/internal/store"
+	"github.com/matwhiting/pllum-connect/internal/wire"
 )
 
 const testKeyHex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
@@ -215,7 +217,7 @@ func TestTheHistoryQueueIsOffWithoutTheFlag(t *testing.T) {
 	emit := network.Emit(func(map[string]any) {})
 	for _, on := range []bool{false, true} {
 		queues := map[string]bool{}
-		for _, n := range networks(st, dir, key, emit, false, on) {
+		for _, n := range networks(st, dir, key, emit, options{historyQueue: on}) {
 			if q, ok := n.(historyQueuer); ok {
 				queues[n.Name()] = q.HistoryQueue()
 			}
@@ -236,8 +238,8 @@ func TestTheHistoryQueueIsOffWithoutTheFlag(t *testing.T) {
 	}
 }
 
-// With the queue, a Meta pushback on Instagram holds Messenger's queue and
-// the other way round.
+// With the queue or Meta's new chats, a Meta pushback on Instagram holds
+// Messenger's queue and new chats and the other way round.
 func TestTheMetaQueuesHoldEachOther(t *testing.T) {
 	dir := t.TempDir()
 	var key [32]byte
@@ -247,25 +249,41 @@ func TestTheMetaQueuesHoldEachOther(t *testing.T) {
 	}
 	defer st.Close()
 	emit := network.Emit(func(map[string]any) {})
-	for _, on := range []bool{false, true} {
+	for _, tc := range []struct {
+		opts options
+		on   bool
+	}{
+		{options{}, false},
+		{options{newChats: map[string]bool{"linkedin": true}}, false},
+		{options{historyQueue: true}, true},
+		{options{newChats: map[string]bool{"instagram": true}}, true},
+		{options{newChats: map[string]bool{"messenger": true}}, true},
+	} {
 		byName := map[string]network.Network{}
-		for _, n := range networks(st, dir, key, emit, false, on) {
+		for _, n := range networks(st, dir, key, emit, tc.opts) {
 			byName[n.Name()] = n
 			defer n.Stop()
 		}
 		ig, m := byName["instagram"].(*instagram.Instagram), byName["messenger"].(*messenger.Messenger)
 		switch {
-		case on && (ig.HeldWith() != network.QueueHolder(m) || m.HeldWith() != network.QueueHolder(ig)):
-			t.Errorf("with the queue, Instagram holds %v and Messenger %v, want each other", ig.HeldWith(), m.HeldWith())
-		case !on && (ig.HeldWith() != nil || m.HeldWith() != nil):
-			t.Errorf("without the queue, a Meta network holds another's")
+		case tc.on && (ig.HeldWith() != network.QueueHolder(m) || m.HeldWith() != network.QueueHolder(ig)):
+			t.Errorf("%+v: Instagram holds %v and Messenger %v, want each other", tc.opts, ig.HeldWith(), m.HeldWith())
+		case !tc.on && (ig.HeldWith() != nil || m.HeldWith() != nil):
+			t.Errorf("%+v: a Meta network holds another's", tc.opts)
 		}
 	}
 }
 
-// Until phase 2b, only WhatsApp starts new chats or finds a chat by
-// address: the server answers unsupported for the rest.
-func TestOnlyWhatsAppStartsNewChats(t *testing.T) {
+// newChatTester is a network that may start new chats (2b's networks).
+type newChatTester interface {
+	network.NewChatSender
+	network.ChatFinder
+}
+
+// Without --new-chats, Instagram, Messenger and LinkedIn start no new chat
+// and find none by address: each answers unsupported (or has no way to),
+// and nothing is asked of any network. WhatsApp's need no flag.
+func TestNewChatsFlagIsOffByDefault(t *testing.T) {
 	dir := t.TempDir()
 	var key [32]byte
 	st, err := store.Open(dir, key)
@@ -273,12 +291,55 @@ func TestOnlyWhatsAppStartsNewChats(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	for _, n := range networks(st, dir, key, network.Emit(func(map[string]any) {}), false, true) {
-		_, sends := n.(network.NewChatSender)
-		_, finds := n.(network.ChatFinder)
-		if want := n.Name() == "whatsapp"; sends != want || finds != want {
-			t.Errorf("%s: new chats %v, chatWith %v; want %v", n.Name(), sends, finds, want)
+	ctx := context.Background()
+	for _, n := range networks(st, dir, key, network.Emit(func(map[string]any) {}), options{historyQueue: true}) {
+		defer n.Stop()
+		if n.Name() == "whatsapp" {
+			if _, ok := n.(newChatTester); !ok {
+				t.Errorf("whatsapp starts no new chats")
+			}
+			continue
 		}
-		n.Stop()
+		nc, ok := n.(newChatTester)
+		if !ok {
+			continue // no way to start one at all
+		}
+		to := network.Recipient{UserID: "17840000000000022"}
+		if _, _, err := nc.SendTo(ctx, network.Outgoing{To: &to, Text: "invented hello", ClientID: "client-invented-1"}); wire.KindOf(err) != wire.Unsupported {
+			t.Errorf("%s: send to a person without the flag gave %v, want unsupported", n.Name(), err)
+		}
+		if _, _, err := nc.ChatWith(ctx, to); wire.KindOf(err) != wire.Unsupported {
+			t.Errorf("%s: chatWith without the flag gave %v, want unsupported", n.Name(), err)
+		}
+	}
+	if opts, ok := parseNewChats(""); !ok || len(opts) != 0 {
+		t.Errorf("no --new-chats named %v, %v; want none", opts, ok)
+	}
+}
+
+func TestUnknownNewChatsNetworkStopsTheStart(t *testing.T) {
+	for list, want := range map[string]bool{
+		"instagram": true, "instagram,messenger,linkedin": true, "messenger, linkedin": true,
+		"whatsapp": false, "instagram,email": false, "Instagram": false, "instagram,": false, ",": false,
+	} {
+		if _, ok := parseNewChats(list); ok != want {
+			t.Errorf("--new-chats %q accepted %v, want %v", list, ok, want)
+		}
+	}
+	bin := buildHelper(t)
+	cmd := exec.Command(bin, "--data", filepath.Join(t.TempDir(), "connect"), "--new-chats", "instagram")
+	cmd.Stdin = strings.NewReader("")
+	var errOut bytes.Buffer
+	cmd.Stderr = &errOut
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("--new-chats instagram ended with %v, want exit 0", err)
+	}
+	if errOut.Len() != 0 {
+		t.Errorf("the helper wrote %d bytes to stderr, want none", errOut.Len())
+	}
+	err := exec.Command(bin, "--data", filepath.Join(t.TempDir(), "connect"), "--new-chats", "whatsapp").Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 2 {
+		t.Errorf("--new-chats whatsapp ended with %v, want exit code 2", err)
 	}
 }

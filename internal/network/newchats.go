@@ -38,9 +38,14 @@ func (r Recipient) Valid() bool {
 	return true
 }
 
-// WhatsAppNewChatsPerDay is how many new chats WhatsApp starts in a local
-// day.
-const WhatsAppNewChatsPerDay = 10
+// How many new chats each network starts in a local day. Instagram's,
+// Messenger's and LinkedIn's start none without --new-chats.
+const (
+	WhatsAppNewChatsPerDay  = 10
+	InstagramNewChatsPerDay = 5
+	MessengerNewChatsPerDay = 5
+	LinkedInNewChatsPerDay  = 3
+)
 
 // NewChatHoldFor is how long new chats wait after a refusal or a pushback.
 const NewChatHoldFor = 24 * time.Hour

@@ -22,6 +22,8 @@ The data folder is made with mode 0700. Only one copy runs per folder: a second 
 
 `--history-queue` turns on the background history queue, which is off without it: on Instagram, Messenger and LinkedIn it pages each chat back to its start, and lists chats older than the first sign-in's year, one request at a time. It asks only while the network is live and quiet, 15 to 25 s after its last request, at most 1,500 times a day; any pushback holds it for a day, a pushback on Instagram or Messenger holds both, and an error it does not know stops it for the rest of the run (after a restart, until the day ends) (PROTOCOL.md, Background history).
 
+`--new-chats instagram,messenger,linkedin` (any of the three, comma-separated) lets those networks start a one-to-one with his first message; none does without it, and any other name stops the start (exit code 2). Each network starts at most a few a local day (Instagram 5; Messenger and LinkedIn start none yet), asks each once and never again, and stops starting them for 24 hours after any pushback (PROTOCOL.md, Additions). WhatsApp's new chats need no flag.
+
 `--gate` adds one hidden method, `gateCounts` (counts only), for Messenger's gate: the one sitting in which a Debug Pllum checks whether its encrypted chats can be read before Messenger is built out. With it, every Messenger sign-in lists every folder afresh (with no 365-day reach, so the counts include the oldest threads) and fetches no history. Pllum's own copy never passes it.
 
 ## Test

@@ -140,7 +140,13 @@ type Instagram struct {
 	bq       *network.Backlog
 	bqGen    int
 	bqRuns   atomic.Int32
-	metaPeer network.QueueHolder // Messenger's queue, which Meta's pushback here holds too
+	metaPeer network.QueueHolder // Messenger's queue and new chats, which Meta's pushback here holds too
+
+	// New chats (newchat.go), with WithNewChats only: nil without, and
+	// then none is started. ncmu makes them one at a time, from the
+	// repeat check to the kept send.
+	newChats *network.NewChats
+	ncmu     sync.Mutex
 }
 
 var (

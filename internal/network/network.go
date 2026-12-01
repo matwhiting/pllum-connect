@@ -177,10 +177,11 @@ type NewChatSender interface {
 	SendTo(ctx context.Context, m Outgoing) (messageID, chatID string, err error)
 }
 
-// QueueHolder is a network whose history queue another network's pushback
-// holds too: Instagram and Messenger are both Meta's (one account
-// provider, one Mac), so a pushback on either quiets both queues. Holding
-// one this way is the receiving end only: it never passes the hold on.
+// QueueHolder is a network whose history queue and new chats another
+// network's pushback holds too: Instagram and Messenger are both Meta's
+// (one account provider, one Mac), so a pushback on either quiets both
+// queues and both networks' new chats. Holding one this way is the
+// receiving end only: it never passes the hold on.
 type QueueHolder interface {
 	HoldQueue(kind wire.Kind)
 }

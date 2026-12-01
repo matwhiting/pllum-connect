@@ -174,6 +174,8 @@ type sendRequest struct {
 	TextOTID string `json:"textOTID,omitempty"` // a text sent before its file: the text's own
 	Target   string `json:"target,omitempty"`   // the line a reaction is to
 	Emoji    string `json:"emoji,omitempty"`
+	NewChat  bool   `json:"newChat,omitempty"` // a new chat's first message (newchat.go): the row's chat is the person's FBID
+	Person   string `json:"person,omitempty"`  // a new chat's person, by Instagram ID
 }
 
 // sendProgress is how far a send got, kept in the outbox row's message
@@ -605,6 +607,10 @@ func (g *Instagram) deliver(id string) {
 	var req sendRequest
 	if json.Unmarshal(o.Request, &req) != nil || req.OTID == "" {
 		g.fail(id, wire.Internal)
+		return
+	}
+	if req.NewChat {
+		g.deliverNew(id, o, req)
 		return
 	}
 	ctx, cancel := g.writeCtx()

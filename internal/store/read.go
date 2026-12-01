@@ -560,3 +560,21 @@ func (s *Store) NextMuteEnd(network string) (endMs int64, ok bool, err error) {
 	}
 	return end.Int64, end.Valid, nil
 }
+
+// KnownParticipant is a person the network has listed in any of its chats,
+// by their ID (never him): what a chat it starts with them is named by.
+func (s *Store) KnownParticipant(network, id string) (Participant, bool) {
+	if s.ready() != nil || network == "" || id == "" {
+		return Participant{}, false
+	}
+	var p Participant
+	var name, phone, handle sql.NullString
+	err := s.db.QueryRow(`SELECT participant_id, name, phone, handle FROM participants
+			WHERE network = ? AND participant_id = ? AND NOT is_self
+			ORDER BY (name IS NULL OR name = ''), chat_id LIMIT 1`, network, id).Scan(&p.ID, &name, &phone, &handle)
+	if err != nil {
+		return Participant{}, false
+	}
+	p.Name, p.Phone, p.Handle = name.String, phone.String, handle.String
+	return p, true
+}

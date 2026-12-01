@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"strings"
 )
 
 // PutPendingHistory keeps one history notification (as the network's own
@@ -149,6 +150,41 @@ func (s *Store) NetworkValue(network, name string) (value string, ok bool, err e
 		return "", false, dbErr(err)
 	}
 	return value, true, nil
+}
+
+// NetworkValueNamed is the name of the one value of the network's, under
+// prefix, that holds value (a reverse lookup of a map the network keeps as
+// "<prefix><key>" → value); ok is false when none holds it, or more than
+// one does (it would be a guess).
+func (s *Store) NetworkValueNamed(network, prefix, value string) (name string, ok bool, err error) {
+	if err := s.ready(); err != nil {
+		return "", false, err
+	}
+	if network == "" || prefix == "" || value == "" {
+		return "", false, errBadRequest
+	}
+	from := network + "." + prefix
+	rows, err := s.db.Query(`SELECT key FROM meta WHERE key >= ? AND key < ? AND value = ? LIMIT 2`,
+		from, from+"\uffff", value)
+	if err != nil {
+		return "", false, dbErr(err)
+	}
+	defer rows.Close()
+	var keys []string
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			return "", false, dbErr(err)
+		}
+		keys = append(keys, k)
+	}
+	if err := rows.Err(); err != nil {
+		return "", false, dbErr(err)
+	}
+	if len(keys) != 1 {
+		return "", false, nil
+	}
+	return strings.TrimPrefix(keys[0], network+"."), true, nil
 }
 
 // PutNetworkValue keeps a network's value under "<network>.<name>"; an
