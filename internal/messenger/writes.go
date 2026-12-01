@@ -31,8 +31,10 @@ import (
 
 // msgrWriter is every write the adapter makes to Messenger, and nothing
 // else: the main socket's ExecuteTasks, handed only a SendMessageTask, a
-// SendReactionTask, a ThreadMarkReadTask or a MuteThreadTask (execute
-// refuses any other before it is called, and metaWriter again); whatsmeow's
+// SendReactionTask, a ThreadMarkReadTask or a MuteThreadTask, and, inside a
+// new chat only (newchat.go), a CreateThreadTask, a CreateWhatsAppThreadTask
+// or one of the follow-up tasks newChatSubtasks admits (execute refuses any
+// other before it is called, and metaWriter again); whatsmeow's
 // SendFBMessage and MarkRead for the encrypted chats; DownloadFB, an
 // encrypted file's download; Upload, a file for an unencrypted chat
 // (meta.Upload: the library's mercury upload, asked once); and UploadFB, a
@@ -59,10 +61,11 @@ var _ msgrWriter = metaWriter{}
 
 var errNotAllowed = &wire.Error{Kind: wire.Refused}
 
-// ExecuteTasks hands Meta one write task of the four allowed; any other,
-// or more than one, is refused here and never reaches the client.
+// ExecuteTasks hands Meta one write task of those allowed (allowedWrite);
+// any other, or more than one, is refused here and never reaches the
+// client.
 func (w metaWriter) ExecuteTasks(ctx context.Context, tasks ...socket.Task) (*table.LSTable, error) {
-	if len(tasks) != 1 || !allowedWrite(tasks[0]) {
+	if len(tasks) != 1 || !allowedWrite(ctx, tasks[0]) {
 		return nil, errNotAllowed
 	}
 	if w.c == nil {
@@ -106,14 +109,15 @@ func (w metaWriter) UploadFB(ctx context.Context, plaintext []byte, mediaType wh
 	return w.wa.Upload(ctx, plaintext, mediaType)
 }
 
-// allowedWrite reports whether a task is one of the four writes the
-// adapter may make.
-func allowedWrite(task socket.Task) bool {
+// allowedWrite reports whether a task is one of the writes the adapter may
+// make: the four, anywhere; a new chat's thread creation and its admitted
+// follow-up tasks (newChatTask), only under a new chat's context.
+func allowedWrite(ctx context.Context, task socket.Task) bool {
 	switch task.(type) {
 	case *socket.SendMessageTask, *socket.SendReactionTask, *socket.ThreadMarkReadTask, *socket.MuteThreadTask:
 		return true
 	}
-	return false
+	return inNewChat(ctx) && newChatTask(task)
 }
 
 // writerFor is the writer of the real clients; nil for any other.
@@ -130,7 +134,8 @@ func writerFor(cli msgrClient, e e2eeClient) msgrWriter {
 }
 
 // execute asks Meta one write task through the pace. A task that is not
-// one of the four writes is refused before anything is asked. ran reports
+// one of the writes allowed (allowedWrite; a new chat's tasks only while
+// the network may start new chats) is refused before anything is asked. ran reports
 // whether the request reached the client (raw is then its own error).
 func (m *Messenger) execute(ctx context.Context, gen int, w msgrWriter, task socket.Task) (resp *table.LSTable, ran bool, raw, err error) {
 	return m.executeThen(ctx, gen, w, task, nil)
@@ -139,8 +144,11 @@ func (m *Messenger) execute(ctx context.Context, gen int, w msgrWriter, task soc
 // executeThen is execute with first run just before the task leaves, after
 // the pace; if first fails, nothing is asked.
 func (m *Messenger) executeThen(ctx context.Context, gen int, w msgrWriter, task socket.Task, first func() error) (resp *table.LSTable, ran bool, raw, err error) {
-	if task == nil || !allowedWrite(task) {
+	if task == nil || !allowedWrite(ctx, task) {
 		return nil, false, nil, errNotAllowed
+	}
+	if newChatTask(task) && m.newChats == nil {
+		return nil, false, nil, errNotAllowed // without --new-chats messenger
 	}
 	ran, raw, err = m.ask(ctx, gen, func(ctx context.Context) (err error) {
 		if first != nil {

@@ -228,7 +228,8 @@ type fakeMeta struct {
 	fbUploads   []whatsmeow.MediaType
 	writeErrs   map[string]error
 	answer      func(t *socket.SendMessageTask) *table.LSTable
-	hook        func(name string) // called once a write is answered, outside the fake's lock
+	taskAnswer  func(t socket.Task) *table.LSTable // Meta's answer to any other write task (by default an empty one)
+	hook        func(name string)                  // called once a write is answered, outside the fake's lock
 	files       map[string][]byte
 
 	// clock is the time the pace runs on; calls are the requests made, with
@@ -882,6 +883,12 @@ func taskName(task socket.Task) string {
 		return "ThreadMarkReadTask"
 	case *socket.MuteThreadTask:
 		return "MuteThreadTask"
+	case *socket.CreateThreadTask:
+		return "CreateThreadTask"
+	case *socket.CreateWhatsAppThreadTask:
+		return "CreateWhatsAppThreadTask"
+	case *table.LSIssueNewTask:
+		return "LSIssueNewTask"
 	}
 	return fmt.Sprintf("%T", task)
 }
@@ -945,6 +952,11 @@ func (w fakeWriter) ExecuteTasks(ctx context.Context, tasks ...socket.Task) (*ta
 		otid := strconv.FormatInt(t.Otid, 10)
 		return &table.LSTable{LSReplaceOptimsiticMessage: []*table.LSReplaceOptimsiticMessage{
 			{OfflineThreadingId: otid, MessageId: "mid.$invented-sent-" + otid}}}, nil
+	}
+	if f.taskAnswer != nil {
+		if a := f.taskAnswer(tasks[0]); a != nil {
+			return a, nil
+		}
 	}
 	return &table.LSTable{}, nil
 }

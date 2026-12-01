@@ -154,6 +154,9 @@ func networks(st *store.Store, dir string, key [32]byte, emit network.Emit, opts
 	if opts.newChats[instagram.Name] {
 		ig.WithNewChats()
 	}
+	if opts.newChats[messenger.Name] {
+		m.WithNewChats()
+	}
 	if opts.historyQueue || opts.newChats[instagram.Name] || opts.newChats[messenger.Name] {
 		// Both are Meta's: a pushback on either holds both queues and both
 		// networks' new chats.

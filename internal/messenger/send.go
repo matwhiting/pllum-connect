@@ -40,7 +40,9 @@ type sendRequest struct {
 	FileID   string `json:"fileID,omitempty"`   // a file sent after its text in an encrypted chat: the file's message ID
 	Target   string `json:"target,omitempty"`   // the line a reaction is to
 	Emoji    string `json:"emoji,omitempty"`
-	WAID     string `json:"waID,omitempty"` // an encrypted chat's reaction: the message ID it goes under
+	WAID     string `json:"waID,omitempty"`    // an encrypted chat's reaction: the message ID it goes under
+	NewChat  bool   `json:"newChat,omitempty"` // a new chat's first message (newchat.go): no chat row until Meta takes it
+	Person   string `json:"person,omitempty"`  // a new chat's person, by FBID
 }
 
 // sendProgress is how far a send got, kept in its row's message before
@@ -346,6 +348,10 @@ func (m *Messenger) deliver(id string) {
 	var req sendRequest
 	if json.Unmarshal(o.Request, &req) != nil {
 		m.fail(id, wire.Internal)
+		return
+	}
+	if req.NewChat {
+		m.deliverNew(id, o, req)
 		return
 	}
 	gen, w := m.writer()

@@ -317,6 +317,36 @@ func TestNewChatsFlagIsOffByDefault(t *testing.T) {
 	}
 }
 
+// --new-chats turns on exactly the networks it names: each named one no
+// longer answers unsupported (nothing is signed in, so it refuses for that
+// instead), and each other one still does.
+func TestNewChatsFlagTurnsOnOnlyTheNetworksItNames(t *testing.T) {
+	dir := t.TempDir()
+	var key [32]byte
+	st, err := store.Open(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	for _, named := range []string{"instagram", "messenger"} {
+		for _, n := range networks(st, dir, key, network.Emit(func(map[string]any) {}), options{newChats: map[string]bool{named: true}}) {
+			defer n.Stop()
+			nc, ok := n.(newChatTester)
+			if !ok || n.Name() == "whatsapp" {
+				continue
+			}
+			to := network.Recipient{UserID: "2000022"}
+			_, _, err := nc.SendTo(ctx, network.Outgoing{To: &to, Text: "invented hello", ClientID: "client-invented-1"})
+			_, _, cerr := nc.ChatWith(ctx, to)
+			on := wire.KindOf(err) != wire.Unsupported && wire.KindOf(cerr) != wire.Unsupported
+			if on != (n.Name() == named) {
+				t.Errorf("--new-chats %s: %s answered %v and %v", named, n.Name(), err, cerr)
+			}
+		}
+	}
+}
+
 func TestUnknownNewChatsNetworkStopsTheStart(t *testing.T) {
 	for list, want := range map[string]bool{
 		"instagram": true, "instagram,messenger,linkedin": true, "messenger, linkedin": true,
