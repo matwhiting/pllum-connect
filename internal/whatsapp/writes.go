@@ -34,10 +34,12 @@ import (
 // else: a message, reply, file or reaction (SendMessage after Upload), a read
 // receipt when he reads (MarkRead), a mute or a "marked unread" (SendAppState
 // with appstate.BuildMute or BuildMarkChatAsRead), a request that his phone
-// upload a photo again (SendMediaRetryReceipt), and unlinking on his
-// Disconnect (Logout). Never presence, typing, edits, deletes, archive, pins,
-// groups, profile, blocking, Status or Channels. *whatsmeow.Client satisfies
-// it.
+// upload a photo again (SendMediaRetryReceipt), unlinking on his
+// Disconnect (Logout), and a new group of people the device already knows
+// with a name, for his message (CreateGroup, only from SendToGroup, behind
+// --new-groups, newgroup.go). Never presence, typing, edits, deletes,
+// archive, pins, any other group change, profile, blocking, Status or
+// Channels. *whatsmeow.Client satisfies it.
 type waWriter interface {
 	GenerateMessageID() types.MessageID
 	SendMessage(ctx context.Context, to types.JID, message *waE2E.Message, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
@@ -47,6 +49,7 @@ type waWriter interface {
 	Download(ctx context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error)
 	SendMediaRetryReceipt(ctx context.Context, message *types.MessageInfo, mediaKey []byte) error
 	Logout(ctx context.Context) error
+	CreateGroup(ctx context.Context, req whatsmeow.ReqCreateGroup) (*types.GroupInfo, error)
 }
 
 var _ waWriter = (*whatsmeow.Client)(nil)
@@ -91,6 +94,10 @@ type sendRequest struct {
 	Target   string `json:"target,omitempty"` // the line a reaction is to
 	Emoji    string `json:"emoji,omitempty"`
 	NewChat  bool   `json:"newChat,omitempty"` // the first message of a new chat (newchat.go)
+	// Group is the new group a send starts (newgroup.go); ToGroup marks a
+	// send to several people that went into the group held with them.
+	Group   *groupRequest `json:"group,omitempty"`
+	ToGroup bool          `json:"toGroup,omitempty"`
 }
 
 // sendJob is one send waiting for its turn.
@@ -174,6 +181,12 @@ func writeErr(err error) error {
 // nothing more: the caller lost the first answer. One whose send failed is
 // done, so the key makes a new send.
 func (w *WhatsApp) Send(ctx context.Context, m network.Outgoing) (string, error) {
+	return w.send(ctx, m, false)
+}
+
+// send is Send; toGroup marks the send as one to several people that went
+// into the group held with them, so its state names that group.
+func (w *WhatsApp) send(ctx context.Context, m network.Outgoing, toGroup bool) (string, error) {
 	// a repeat is answered before anything else, so one asked again while
 	// the connection is down still gets the send it made
 	if m.ClientID != "" {
@@ -193,7 +206,7 @@ func (w *WhatsApp) Send(ctx context.Context, m network.Outgoing) (string, error)
 	if err != nil {
 		return "", err
 	}
-	req := sendRequest{Text: m.Text, ReplyTo: m.ReplyTo, Kind: "text"}
+	req := sendRequest{Text: m.Text, ReplyTo: m.ReplyTo, Kind: "text", ToGroup: toGroup}
 	if m.File != "" {
 		name := m.FileName
 		if name == "" {
@@ -494,6 +507,13 @@ func (w *WhatsApp) sendOut(ctx context.Context, o store.Outgoing, resend bool) e
 		w.fail(o.ID, wire.Internal)
 		return errInternal
 	}
+	if req.Group != nil && strings.HasPrefix(o.ChatID, newGroupPrefix) {
+		// A new group: made first (once), then the message goes into it.
+		var err error
+		if o, req, err = w.makeGroup(ctx, cli, o, req); err != nil {
+			return err
+		}
+	}
 	jid, err := types.ParseJID(o.ChatID)
 	if err != nil {
 		w.fail(o.ID, wire.NotOnNetwork)
@@ -544,6 +564,11 @@ func (w *WhatsApp) sendOut(ctx context.Context, o store.Outgoing, resend bool) e
 				w.newChats.Hold(wire.Refused)
 			}
 		}
+		if req.Group != nil {
+			// A new group's first message turned down holds new chats and
+			// groups a day too; the group stays, for a send into it.
+			w.newChats.Hold(wire.Refused)
+		}
 		w.fail(o.ID, kind)
 		return &wire.Error{Kind: kind}
 	}
@@ -552,8 +577,9 @@ func (w *WhatsApp) sendOut(ctx context.Context, o store.Outgoing, resend bool) e
 	if ts.IsZero() {
 		ts = w.clock.Now()
 	}
-	if req.NewChat {
-		// Accepted: only now is the new chat stored, so none is ever empty.
+	if req.NewChat || req.Group != nil {
+		// Accepted: only now is the new chat stored, so none is ever empty
+		// (a new group is stored once made; this only makes sure).
 		if err := w.ensureChat(o.ChatID, jid); err != nil {
 			return errUnclear // sent, not stored: as a line not stored, below
 		}
@@ -698,19 +724,36 @@ func (w *WhatsApp) sentLine(o store.Outgoing, req sendRequest, m *waE2E.Message,
 }
 
 // SendState is what became of a send: sending (also while unclear), sent,
-// failed with its kind, or unknown for an ID the outbox never held.
+// failed with its kind, or unknown for an ID the outbox never held and for
+// a new group that may have been made (never asked again). A send to
+// several people also names its group once the store holds it, and a new
+// group how many members WhatsApp would not add.
 func (w *WhatsApp) SendState(messageID string) network.SendState {
 	o, ok, err := w.st.Outgoing(Name, messageID)
 	if err != nil || !ok {
 		return network.SendState{State: network.SendUnknown}
 	}
+	st := network.SendState{State: network.SendSending}
 	switch o.State {
 	case store.OutSent:
-		return network.SendState{State: network.SendSent}
+		st.State = network.SendSent
 	case store.OutFailed:
-		return network.SendState{State: network.SendFailed, Kind: wire.Kind(o.Fail)}
+		st.State, st.Kind = network.SendFailed, wire.Kind(o.Fail)
+	case store.OutUnknown:
+		st.State = network.SendUnknown
 	}
-	return network.SendState{State: network.SendSending}
+	var req sendRequest
+	if json.Unmarshal(o.Request, &req) == nil && (req.Group != nil || req.ToGroup) {
+		if !strings.HasPrefix(o.ChatID, newGroupPrefix) {
+			if held, ok := w.st.ChatFor(Name, o.ChatID); ok {
+				st.ChatID = held
+			}
+		}
+		if req.Group != nil {
+			st.NotAdded = req.Group.NotAdded
+		}
+	}
+	return st
 }
 
 // React sends his reaction (or, with an empty emoji, removes it) to a held

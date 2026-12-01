@@ -384,18 +384,11 @@ func TestNewGroupsFlagIsOffByDefault(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	ctx := context.Background()
 	all := map[string]bool{"instagram": true, "messenger": true, "linkedin": true}
-	for _, n := range networks(st, dir, key, network.Emit(func(map[string]any) {}), options{historyQueue: true, newChats: all}) {
-		defer n.Stop()
-		ng, ok := n.(network.NewGroupSender)
-		if !ok {
-			continue // no way to start one at all
-		}
-		g := &network.NewGroup{Members: []network.Recipient{{UserID: "2000011"}, {UserID: "2000022"}}}
-		if _, _, err := ng.SendToGroup(ctx, network.Outgoing{Group: g, Text: "invented hello", ClientID: "client-invented-1"}); wire.KindOf(err) != wire.Unsupported {
-			t.Errorf("%s: a group without the flag gave %v, want unsupported", n.Name(), err)
-		}
+	tried := groupsAnswer(t, networks(st, dir, key, network.Emit(func(map[string]any) {}), options{historyQueue: true, newChats: all}),
+		func(name string) wire.Kind { return wire.Unsupported })
+	if !tried["whatsapp"] {
+		t.Errorf("WhatsApp was not asked: %v", tried)
 	}
 	if groups, ok := parseNewGroups("", all); !ok || len(groups) != 0 {
 		t.Errorf("no --new-groups named %v, %v; want none", groups, ok)
@@ -492,20 +485,65 @@ func TestNewGroupsNeverTurnsOnMessenger(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	// Even handed the option directly, Messenger starts no group.
-	for _, n := range networks(st, dir, key, network.Emit(func(map[string]any) {}),
-		options{newChats: chats, newGroups: map[string]bool{"messenger": true}}) {
+	// Even handed the option directly, Messenger starts no group, and
+	// naming it turns on no other network's.
+	tried := groupsAnswer(t, networks(st, dir, key, network.Emit(func(map[string]any) {}),
+		options{newChats: chats, newGroups: map[string]bool{"messenger": true}}),
+		func(name string) wire.Kind { return wire.Unsupported })
+	if !tried["whatsapp"] {
+		t.Errorf("WhatsApp was not asked: %v", tried)
+	}
+}
+
+// --new-groups whatsapp reaches WhatsApp: a group there is no longer
+// unsupported (it is notConnected, as nothing is signed in), and every
+// other network's still is.
+func TestNewGroupsWhatsAppTurnsOnWhatsAppOnly(t *testing.T) {
+	dir := t.TempDir()
+	var key [32]byte
+	st, err := store.Open(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	groups, ok := parseNewGroups("whatsapp", nil)
+	if !ok {
+		t.Fatalf("--new-groups whatsapp was refused")
+	}
+	tried := groupsAnswer(t, networks(st, dir, key, network.Emit(func(map[string]any) {}),
+		options{newChats: map[string]bool{"instagram": true, "messenger": true, "linkedin": true}, newGroups: groups}),
+		func(name string) wire.Kind {
+			if name == "whatsapp" {
+				return wire.NotConnected
+			}
+			return wire.Unsupported
+		})
+	if !tried["whatsapp"] {
+		t.Errorf("WhatsApp was not asked: %v", tried)
+	}
+}
+
+// groupsAnswer asks each network that can start groups for one, with two
+// invented people as that network names them, and checks the kind of its
+// answer; it gives the networks asked. Each network is stopped after.
+func groupsAnswer(t *testing.T, nets []network.Network, want func(name string) wire.Kind) map[string]bool {
+	t.Helper()
+	tried := map[string]bool{}
+	for _, n := range nets {
 		defer n.Stop()
-		if n.Name() != "messenger" {
-			continue
-		}
 		ng, ok := n.(network.NewGroupSender)
 		if !ok {
-			continue
+			continue // no way to start one at all
 		}
-		g := &network.NewGroup{Members: []network.Recipient{{UserID: "2000011"}, {UserID: "2000022"}}}
-		if _, _, err := ng.SendToGroup(context.Background(), network.Outgoing{Group: g, Text: "invented hello"}); wire.KindOf(err) != wire.Unsupported {
-			t.Errorf("messenger: a group gave %v, want unsupported", err)
+		g := &network.NewGroup{Name: "Invented Name", Members: []network.Recipient{{UserID: "2000011"}, {UserID: "2000022"}}}
+		if n.Name() == "whatsapp" {
+			g.Members = []network.Recipient{{Phone: "+10000000001"}, {Phone: "+10000000002"}}
+		}
+		tried[n.Name()] = true
+		_, _, err := ng.SendToGroup(context.Background(), network.Outgoing{Group: g, Text: "invented hello", ClientID: "client-invented-1"})
+		if k := wire.KindOf(err); k != want(n.Name()) {
+			t.Errorf("%s: a group gave %v, want %s", n.Name(), err, want(n.Name()))
 		}
 	}
+	return tried
 }

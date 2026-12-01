@@ -813,6 +813,7 @@ func TestSendToAGroupAnswersItsChat(t *testing.T) {
 	}
 	r = result(t, h.call("s2", "send", map[string]any{
 		"group": map[string]any{"members": members("+10000000005", "+10000000006")}, "text": "invented hello",
+		"clientID": "client-nogroup",
 	}))
 	if r["messageID"] != "made-nogroup" || r["chatID"] != nil {
 		t.Errorf("send to a group not made yet = %v, want chatID null", r)
@@ -851,6 +852,26 @@ func TestSendWithGroupAndToIsABadRequest(t *testing.T) {
 	}
 }
 
+// A group's send needs the caller's key, so an answer lost and asked again
+// never makes a second group, and words: whitespace alone is no message.
+func TestAGroupSendNeedsAKeyAndText(t *testing.T) {
+	h, wa := startGroups(t)
+	group := map[string]any{"members": members("+10000000001", "+10000000003"), "name": "Invented Name"}
+	for i, p := range []map[string]any{
+		{"group": group, "text": "invented hello"},
+		{"group": group, "text": "invented hello", "clientID": ""},
+		{"group": group, "text": " ", "clientID": "client-group"},
+		{"group": group, "text": "\n\t \r\n", "clientID": "client-group"},
+	} {
+		if k := kindOf(t, h.call(fmt.Sprintf("k%d", i), "send", p)); k != string(wire.BadRequest) {
+			t.Errorf("send %v gave %s, want badRequest", p, k)
+		}
+	}
+	if groups, _ := wa.written(); groups != 0 {
+		t.Errorf("a group send without a key or words reached the network")
+	}
+}
+
 func TestGroupWithAFileIsABadRequest(t *testing.T) {
 	h, wa := startGroups(t)
 	group := map[string]any{"members": members("+10000000001", "+10000000003")}
@@ -871,7 +892,7 @@ func TestGroupOnANetworkWithoutGroupsIsUnsupported(t *testing.T) {
 	h, _ := startGroups(t)
 	p := map[string]any{"group": map[string]any{"members": []any{
 		map[string]any{"userID": "17840000000000011"}, map[string]any{"userID": "17840000000000022"},
-	}}, "text": "x"}
+	}}, "text": "x", "clientID": "client-ig"}
 	if k := kindOf(t, igCall(h, "u1", "send", p)); k != string(wire.Unsupported) {
 		t.Errorf("send to a group on instagram gave %s, want unsupported", k)
 	}

@@ -208,8 +208,12 @@ func networks(st *store.Store, dir string, key [32]byte, emit network.Emit, opts
 		ig.HoldWith(m)
 		m.HoldWith(ig)
 	}
+	wa := whatsapp.New(st, dir, key, emit.For(whatsapp.Name)).WithMedia(media)
+	if opts.newGroups[whatsapp.Name] {
+		wa.WithNewGroups()
+	}
 	return []network.Network{
-		whatsapp.New(st, dir, key, emit.For(whatsapp.Name)).WithMedia(media),
+		wa,
 		ig,
 		m,
 		linkedin.New(st, dir, key, emit.For(linkedin.Name), linkedin.Options{Media: media, HistoryQueue: opts.historyQueue, NewChats: opts.newChats[linkedin.Name]}),

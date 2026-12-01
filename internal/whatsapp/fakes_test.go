@@ -99,6 +99,16 @@ type fakeClient struct {
 	canonical  map[string]string // digits asked → the digits WhatsApp answers, when they differ
 	checkErr   error             // when set, IsOnWhatsApp fails with it
 	checkBlock chan struct{}     // when set, IsOnWhatsApp waits for it or its context
+
+	// CreateGroup: every request, and how it answers. A group made is
+	// madeGroupJID(n) for the n-th group; each member is answered as asked
+	// (by number, or as the LID answerLID gives for their digits), with the
+	// error refuseAdd gives for their digits, and him as its superadmin.
+	creates     []whatsmeow.ReqCreateGroup
+	createErr   error         // when set, CreateGroup fails with it
+	createBlock chan struct{} // when set, CreateGroup waits for it or its context
+	refuseAdd   map[string]int
+	answerLID   map[string]types.JID
 }
 
 type sentMessage struct {
@@ -278,11 +288,56 @@ func (f *fakeClient) Logout(ctx context.Context) error {
 	return f.dev.Delete(ctx)
 }
 
+// madeGroupJID is the n-th group the fake makes (from 1).
+func madeGroupJID(n int) types.JID {
+	return types.NewJID(fmt.Sprintf("1200000000000001%02d", n), types.GroupServer)
+}
+
+// CreateGroup keeps the request, then waits, fails or makes the group.
+func (f *fakeClient) CreateGroup(ctx context.Context, req whatsmeow.ReqCreateGroup) (*types.GroupInfo, error) {
+	kept := req
+	kept.Participants = append([]types.JID(nil), req.Participants...)
+	f.mu.Lock()
+	f.creates = append(f.creates, kept)
+	n, block := len(f.creates), f.createBlock
+	f.mu.Unlock()
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.createErr != nil {
+		return nil, f.createErr
+	}
+	info := &types.GroupInfo{JID: madeGroupJID(n), GroupName: types.GroupName{Name: req.Name}}
+	info.Participants = append(info.Participants, types.GroupParticipant{JID: selfLID, LID: selfLID, PhoneNumber: selfJID,
+		IsAdmin: true, IsSuperAdmin: true})
+	for _, p := range req.Participants {
+		gp := types.GroupParticipant{JID: p, PhoneNumber: p, Error: f.refuseAdd[p.User]}
+		if lid, ok := f.answerLID[p.User]; ok {
+			gp.JID, gp.LID = lid, lid
+		}
+		info.Participants = append(info.Participants, gp)
+	}
+	return info, nil
+}
+
+// createsMade are the CreateGroup requests so far.
+func (f *fakeClient) createsMade() []whatsmeow.ReqCreateGroup {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]whatsmeow.ReqCreateGroup(nil), f.creates...)
+}
+
 // writes is everything the fake was asked to write, as one count.
 func (f *fakeClient) writes() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return len(f.sent) + len(f.uploads) + len(f.marks) + len(f.patches) + len(f.retries) + f.logouts
+	return len(f.sent) + len(f.uploads) + len(f.marks) + len(f.patches) + len(f.retries) + f.logouts + len(f.creates)
 }
 
 // with runs fn under the fake's lock, to set what it does next.
@@ -493,6 +548,7 @@ type rig struct {
 	mu      sync.Mutex
 	clients []*fakeClient
 	onMake  func(*fakeClient)
+	groups  bool // each adapter made starts new groups (WithNewGroups)
 }
 
 // newRig makes an adapter; paired puts a linked device (selfJID) in the
@@ -519,6 +575,9 @@ func (r *rig) fresh() {
 	r.log = &eventLog{}
 	w := New(r.st, r.dir, testKey, network.Emit(r.log.Emit).For("whatsapp"))
 	w.clock = r.clock
+	if r.groups {
+		w.WithNewGroups()
+	}
 	w.newClient = func(dev *wastore.Device) waClient {
 		fc := newFakeClient(dev)
 		r.mu.Lock()

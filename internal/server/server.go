@@ -13,6 +13,7 @@ import (
 	"io"
 	"path/filepath"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -599,12 +600,15 @@ var methods = map[string]handler{
 		}
 		if p.Group != nil {
 			// To several people: into their group, or a new one. Text only,
-			// and never empty: a group is not made without his message.
+			// and never empty: a group is not made without his message. The
+			// caller's key is required, so an answer lost and asked again
+			// can never make a second group.
 			g := network.NewGroup{Name: p.Group.Name}
 			for _, m := range p.Group.Members {
 				g.Members = append(g.Members, m.network())
 			}
-			if p.ChatID != "" || p.To != nil || !g.Valid() || p.Text == "" || p.File != "" || p.ReplyTo != "" {
+			if p.ChatID != "" || p.To != nil || !g.Valid() || strings.TrimSpace(p.Text) == "" || p.ClientID == "" ||
+				p.File != "" || p.ReplyTo != "" {
 				return nil, badRequest
 			}
 			ng, ok := n.(network.NewGroupSender)

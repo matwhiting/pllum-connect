@@ -140,9 +140,14 @@ type WhatsApp struct {
 	// newChats gates new chats by number (newchat.go), kept in the
 	// network's own values.
 	newChats *network.NewChats
-	// ncmu serialises SendTo's new chats, from the repeat check to keeping
-	// the send, so two calls under one key count one and check once.
-	ncmu   sync.Mutex
+	// ncmu serialises SendTo's new chats and SendToGroup's new groups, from
+	// the repeat check to keeping the send, so two calls under one key
+	// count one and ask once.
+	ncmu sync.Mutex
+	// newGroups is --new-groups whatsapp (WithNewGroups): without it no
+	// group is ever made (newgroup.go).
+	newGroups bool
+
 	rmu    sync.Mutex
 	mretry map[string]chan *events.MediaRetry // media retries waiting for his phone
 }
@@ -154,6 +159,16 @@ var _ network.Network = (*WhatsApp)(nil)
 // Start.
 func (w *WhatsApp) WithMedia(media *mediacache.Cache) *WhatsApp {
 	w.media = media
+	return w
+}
+
+// WithNewGroups lets the network start new groups (--new-groups whatsapp),
+// at most network.WhatsAppNewGroupsPerDay a local day, each also one of the
+// day's new chats. Without it `send` with `group` is unsupported. Call it
+// before Start.
+func (w *WhatsApp) WithNewGroups() *WhatsApp {
+	w.newGroups = true
+	w.newChats.GroupsPerDay = network.WhatsAppNewGroupsPerDay
 	return w
 }
 
