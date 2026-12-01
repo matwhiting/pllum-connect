@@ -37,7 +37,10 @@ import (
 // backup's (enc_history.go): "ecursor.<chat>" → where a chat's backup goes on
 // (ms), "encDone.<chat>" when it has no more, "estalled.<chat>" while it is
 // held, "ebf.<chat>" and "ebfPages" (the first restore's pages, a chat's
-// and in all) and "ebackfilled" once that has run.
+// and in all) and "ebackfilled" once that has run. New chats (newchat.go):
+// "ncpend.<chat>" → the send's ID while a new chat's first message is not
+// taken (a listing then never stores the chat empty), and "nc.day" and
+// "nc.hold" (network.NewChats).
 
 // Server suffixes of the encrypted chats.
 const (

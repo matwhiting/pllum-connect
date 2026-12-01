@@ -343,9 +343,9 @@ func TestNoGroupOrSearchIsEverAsked(t *testing.T) {
 	if _, _, err := h.sendTo(bobIG, "invented hello", "client-invented-1"); err != nil {
 		t.Fatal(err)
 	}
-	forbidden := []string{"CreateGroup", "SearchUsers", "GetUserForNewDM", "GetThread"}
+	forbidden := []string{"CreateGroup", "SearchUsers", "GetUserForNewDM"}
 	for _, c := range h.m.requests() {
-		for _, f := range forbidden[:3] {
+		for _, f := range forbidden {
 			if c.name == f {
 				t.Errorf("asked %s", f)
 			}
@@ -354,7 +354,7 @@ func TestNoGroupOrSearchIsEverAsked(t *testing.T) {
 	for _, typ := range []reflect.Type{reflect.TypeFor[igClient](), reflect.TypeFor[igWriter]()} {
 		for i := range typ.NumMethod() {
 			name := typ.Method(i).Name
-			for _, f := range forbidden[:3] {
+			for _, f := range forbidden {
 				if name == f {
 					t.Errorf("%s can ask %s", typ, name)
 				}
@@ -374,5 +374,81 @@ func TestNoGroupOrSearchIsEverAsked(t *testing.T) {
 	}
 	if got := h.m.namesSince(n); len(got) != 0 {
 		t.Errorf("asked %v", got)
+	}
+}
+
+// Review Focus 1: Meta naming, for Bob, a thread the store already holds
+// as another chat (Alice's one-to-one, the group) sends nothing, and holds
+// new chats a day.
+func TestAThreadHeldAsAnotherChatIsNeverSentInto(t *testing.T) {
+	for _, tc := range []struct{ name, thread, chat string }{
+		{"another person's one-to-one", aliceThread, aliceChat},
+		{"a group", groupChat, chatIDOf(groupKey)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newChatHarness(t, withNewChats)
+			if placed, ok := h.g.chatOfThread(tc.thread); !ok || placed != tc.chat {
+				t.Fatalf("the store holds thread %s as %q, %v; want %s", tc.thread, placed, ok, tc.chat)
+			}
+			h.m.threadIDs = func(int64) (*instameow.ThreadIGIDs, error) {
+				return &instameow.ThreadIGIDs{ShortID: tc.thread, LongID: bobLong}, nil
+			}
+			n := h.m.mark()
+			id, _, err := h.sendTo(bobIG, "invented hello", "client-invented-1")
+			if err != nil {
+				t.Fatalf("SendTo: %v", err)
+			}
+			if got := h.m.namesSince(n); !reflect.DeepEqual(got, []string{"FetchThreadID"}) {
+				t.Errorf("asked %v, want FetchThreadID alone", got)
+			}
+			if st := h.g.SendState(id); st.State != network.SendFailed || st.Kind != wire.Refused {
+				t.Errorf("the send is %+v, want failed refused", st)
+			}
+			if left := h.left(); left != 0 {
+				t.Errorf("%d new chats left, want none (held)", left)
+			}
+			if _, ok := h.st.ChatFor(Name, bobChat); ok {
+				t.Errorf("a chat was stored for Bob")
+			}
+			if placed, _ := h.g.chatOfThread(tc.thread); placed != tc.chat {
+				t.Errorf("the thread now leads to %q, want %s still", placed, tc.chat)
+			}
+		})
+	}
+}
+
+// Meta naming Bob's own one-to-one, held under a key of its own, makes the
+// send an ordinary one into it: no second chat, nothing counted.
+func TestAThreadHeldAsHisOwnOneToOneIsAnOrdinarySend(t *testing.T) {
+	h := newChatHarness(t, withNewChats)
+	const bobOld = "7700000000000009"
+	if err := h.st.PutChat(Name, store.ChatInfo{ID: bobOld, Kind: "single",
+		Participants: []store.Participant{{ID: bobIG, Name: "Bob Invented"}, {ID: selfIG, IsSelf: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.st.PutNetworkValue(Name, "thread."+bobThread, bobOld); err != nil {
+		t.Fatal(err)
+	}
+	id, _, err := h.sendTo(bobIG, "invented hello", "client-invented-1")
+	if err != nil {
+		t.Fatalf("SendTo: %v", err)
+	}
+	if st := h.g.SendState(id); st.State != network.SendSent {
+		t.Fatalf("the send is %+v, want sent", st)
+	}
+	if _, ok := h.lines(bobOld)[sentID(otidOf(t, id))]; !ok {
+		t.Errorf("his line is not in Bob's own one-to-one")
+	}
+	if c, ok, _ := h.st.Chat(Name, bobChat); ok && c.ID != bobOld {
+		t.Errorf("a second chat %q was stored for Bob", c.ID)
+	}
+	if left := h.left(); left != network.InstagramNewChatsPerDay {
+		t.Errorf("left %d, want the count given back", left)
+	}
+	if got, ok, _ := h.g.ChatWith(context.Background(), network.Recipient{UserID: bobIG}); !ok || got != bobOld {
+		t.Errorf("chatWith Bob = %q, %v; want his own one-to-one", got, ok)
+	}
+	if id2, chat2, err := h.sendTo(bobIG, "invented hello", "client-invented-1"); id2 != id || chat2 != bobOld || err != nil {
+		t.Errorf("the repeat answered %q %q %v", id2, chat2, err)
 	}
 }

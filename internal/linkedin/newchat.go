@@ -222,7 +222,11 @@ func (l *LinkedIn) deliverNew(base context.Context, id string, o store.Outgoing,
 		_ = l.st.SetOutgoingState(Name, id, store.OutUnknown, "")
 		return
 	}
-	if err := l.storeNewChat(chat, req.Person); err != nil {
+	if c, held, err := l.st.Chat(Name, chat); err == nil && held && !onlyWith(c, req.Person) {
+		// LinkedIn answered with a conversation the store holds as another
+		// chat (a group, someone else's): his line goes in it, and the chat
+		// is left as it is.
+	} else if err := l.storeNewChat(chat, req.Person); err != nil {
 		_ = l.st.SetOutgoingState(Name, id, store.OutUnknown, "")
 		return
 	}
@@ -244,4 +248,18 @@ func (l *LinkedIn) storeNewChat(chat, person string) error {
 	}
 	return l.st.PutChat(Name, store.ChatInfo{ID: chat, Kind: "single", Participants: parts,
 		LastActivityMs: l.clock.Now().UnixMilli()})
+}
+
+// onlyWith reports whether a stored chat is a one-to-one with no other
+// person than this one (or none named yet).
+func onlyWith(c store.Chat, person string) bool {
+	if c.Kind == "group" {
+		return false
+	}
+	for _, p := range c.Participants {
+		if !p.IsSelf && p.ID != person {
+			return false
+		}
+	}
+	return true
 }

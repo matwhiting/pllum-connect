@@ -305,7 +305,7 @@ func TestTheGateAdmitsThreadCreationOnlyInANewChat(t *testing.T) {
 }
 
 func TestAnUnknownSubtaskIsRefused(t *testing.T) {
-	sub := &table.LSIssueNewTask{QueueName: "invented-queue", Context: 999999, TaskValue: `{"invented":1}`}
+	sub := &table.LSIssueNewTask{QueueName: "invented_queue_123456", Context: 999999, TaskValue: `{"invented":1}`}
 	if _, err := (metaWriter{}).ExecuteTasks(withNewChat(context.Background()), sub); !errors.Is(err, errNotAllowed) {
 		t.Errorf("an unknown follow-up task passed the writer's gate: %v", err)
 	}
@@ -328,7 +328,7 @@ func TestAnUnknownSubtaskIsRefused(t *testing.T) {
 		t.Errorf("the send is %+v, want sent", st)
 	}
 	text := h.diagText(t)
-	if !strings.Contains(text, "new chat: 1 follow-up tasks not asked: unnamed") {
+	if !strings.Contains(text, `new chat: 1 follow-up tasks not asked: unnamed (queue "invented_queue_#")`) {
 		t.Errorf("the diagnostics hold no line for the refused follow-up task:\n%s", text)
 	}
 	if regexp.MustCompile(`[0-9]{5,}`).MatchString(strings.Join(lineWith(text, "new chat:"), "\n")) {
@@ -537,5 +537,95 @@ func TestMessengerNewChatAsksNothingForAStranger(t *testing.T) {
 	}
 	if left := h.left(); left != network.MessengerNewChatsPerDay {
 		t.Errorf("left %d, want nothing counted", left)
+	}
+}
+
+// newThreadListed is a main-socket table listing Frank's encrypted thread,
+// with no line in it, as Meta might push it once the creation tasks made it.
+func newThreadListed() *table.LSTable {
+	return &table.LSTable{
+		LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{
+			thread(frankFBID, table.ENCRYPTED_OVER_WA_ONE_TO_ONE, time.Date(2026, 3, 2, 9, 0, 0, 0, time.UTC), "inbox"),
+		},
+		LSAddParticipantIdToGroupThread: []*table.LSAddParticipantIdToGroupThread{
+			{ThreadKey: frankFBID, ContactId: frankFBID}, {ThreadKey: frankFBID, ContactId: selfFBID},
+		},
+	}
+}
+
+// Review Focus 3 (ruling: a new chat is never stored empty, Messenger
+// included): Meta listing the new thread before his message is taken
+// stores nothing; it is stored, with his line, once the message is taken.
+func TestANewChatsThreadListedEarlyIsNotStoredEmpty(t *testing.T) {
+	h := newChatHarness(t, withNewChats)
+	storedEarly := false
+	h.f.hook = func(name string) {
+		if name == "CreateWhatsAppThreadTask" {
+			h.f.last().dispatch(newThreadListed())
+			_, storedEarly = h.st.ChatFor(Name, frankChat)
+		}
+	}
+	id, _, err := h.sendTo(t, frankFBID, canary+" hello", "key-1")
+	if err != nil {
+		t.Fatalf("SendTo: %v", err)
+	}
+	if storedEarly {
+		t.Errorf("the new thread was stored before his message was taken")
+	}
+	if st := h.m.SendState(id); st.State != network.SendSent {
+		t.Fatalf("the send is %+v, want sent", st)
+	}
+	if _, ok := h.line(t, frankChat, id); !ok {
+		t.Errorf("his line is not in the new chat")
+	}
+	// Listed again now, it is stored as any thread.
+	h.f.hook = nil
+	h.f.last().dispatch(newThreadListed())
+	if c := h.chat(t, frankChat); c.Kind != "single" {
+		t.Errorf("the chat is %+v after a later listing", c)
+	}
+}
+
+// A new chat whose message is not taken leaves its thread only on Meta: a
+// listing during it, or after it, stores nothing.
+func TestAFailedNewChatsThreadIsNeverStored(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want network.SendState
+	}{
+		{"refused", whatsmeow.ErrServerReturnedError, network.SendState{State: network.SendFailed, Kind: wire.Refused}},
+		{"unclear", whatsmeow.ErrMessageTimedOut, network.SendState{State: network.SendUnknown}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newChatHarness(t, withNewChats)
+			h.f.hook = func(name string) {
+				if name == "CreateWhatsAppThreadTask" {
+					h.f.last().dispatch(newThreadListed())
+				}
+			}
+			h.f.setErr("SendFBMessage", tc.err)
+			id, _, err := h.sendTo(t, frankFBID, canary+" hello", "key-1")
+			if err != nil {
+				t.Fatalf("SendTo: %v", err)
+			}
+			if st := h.m.SendState(id); st != tc.want {
+				t.Errorf("the send is %+v, want %+v", st, tc.want)
+			}
+			h.f.hook = nil
+			h.f.last().dispatch(newThreadListed())
+			h.settle()
+			if _, ok := h.st.ChatFor(Name, frankChat); ok {
+				t.Errorf("an empty chat was stored for the failed new chat")
+			}
+			// A line from Frank in that thread stores it, with the line.
+			at := h.f.clock.Now()
+			tbl := newThreadListed()
+			tbl.LSUpsertMessage = history(frankFBID, false, line("mid.$invented-f1", frankFBID, at, canary+" reply")).LSUpsertMessage
+			h.f.last().dispatch(tbl)
+			if _, ok := h.line(t, frankChat, "mid.$invented-f1"); !ok {
+				t.Errorf("a thread with a line in it was not stored")
+			}
+		})
 	}
 }

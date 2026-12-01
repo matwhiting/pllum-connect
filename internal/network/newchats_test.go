@@ -89,3 +89,29 @@ func TestNewChatsHoldADayAfterAPushback(t *testing.T) {
 		t.Fatalf("after the day Take = %v", err)
 	}
 }
+
+func TestNewChatsGiveBackOnlyTodaysCount(t *testing.T) {
+	st := openNewChatsStore(t)
+	clock := testkit.NewClock(time.Date(2026, 6, 10, 9, 0, 0, 0, time.Local))
+	n := newChatsOn(t, st, clock, 2)
+	n.Give() // nothing counted: nothing to give
+	if n.Left() != 2 {
+		t.Fatalf("Left = %d after a Give with none taken, want 2", n.Left())
+	}
+	if err := n.Take(); err != nil {
+		t.Fatal(err)
+	}
+	n.Give()
+	if n.Left() != 2 {
+		t.Errorf("Left = %d after a Take and a Give, want 2", n.Left())
+	}
+	if err := n.Take(); err != nil {
+		t.Fatal(err)
+	}
+	// Yesterday's count is never given back into today's.
+	clock.Advance(24 * time.Hour)
+	n.Give()
+	if n.Left() != 2 {
+		t.Errorf("Left = %d the next day after a Give, want 2", n.Left())
+	}
+}

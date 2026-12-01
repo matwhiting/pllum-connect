@@ -187,6 +187,7 @@ type threadRow struct {
 type tableCtx struct {
 	rows   map[int64][]threadRow
 	hybrid map[int64]string // an older thread key → its encrypted chat
+	lined  map[int64]bool   // the thread keys this table has lines for
 }
 
 // placeKey is the chat a thread key's lines and changes belong to: the
@@ -240,8 +241,12 @@ func (m *Messenger) ingest(tbl *table.LSTable, source string) {
 		return
 	}
 	m.addTable(tbl)
-	tc := &tableCtx{rows: map[int64][]threadRow{}, hybrid: map[int64]string{}}
+	tc := &tableCtx{rows: map[int64][]threadRow{}, hybrid: map[int64]string{}, lined: map[int64]bool{}}
 	changed := false
+	tblLines := lines(tbl)
+	for _, w := range tblLines {
+		tc.lined[w.ThreadKey] = true
+	}
 
 	for _, c := range tbl.LSDeleteThenInsertContact {
 		m.learnName(c.Id, c.Name)
@@ -314,7 +319,7 @@ func (m *Messenger) ingest(tbl *table.LSTable, source string) {
 	}
 	added, got := map[int64]int{}, map[int64]int{}
 	var todo []placed
-	for _, w := range lines(tbl) {
+	for _, w := range tblLines {
 		chat, ok := m.placeKey(tc, w.ThreadKey)
 		if !ok {
 			continue
@@ -517,6 +522,9 @@ func (m *Messenger) writeThread(tc *tableCtx, r threadRow) bool {
 		// chat's.
 		person, _ = strconv.ParseInt(strings.TrimSuffix(c, oneToOneSuffix), 10, 64)
 	}
+	if !tc.lined[r.key] && m.heldBackEmpty(p.chat) {
+		return false // a new chat's thread, not stored until his message is taken
+	}
 	cutover := strings.HasPrefix(r.folder, cutoverFolder)
 	if p.alias != "" {
 		m.alias(p.alias, p.chat, false)
@@ -581,7 +589,7 @@ func (m *Messenger) members(tc *tableCtx, tbl *table.LSTable) bool {
 	var order []string
 	get := func(key int64) *change {
 		chat, ok := m.placeKey(tc, key)
-		if !ok {
+		if !ok || !tc.lined[key] && m.heldBackEmpty(chat) {
 			return nil
 		}
 		c := byChat[chat]

@@ -46,8 +46,10 @@ import (
 // inbox), the follow-up tasks its answer issues (LSIssueNewTask) that
 // newChatSubtasks admits, and then the text by whatsmeow's SendFBMessage
 // to "<FBID>@msgr", as an encrypted chat's send goes. The chat is stored
-// only once Meta takes the message, so none is ever empty in the store;
-// until then `send` answers no chat ID.
+// only once Meta takes the message, so none is ever empty in the store:
+// until then (and for good, if the message is not taken) a listing of the
+// person's thread is not stored unless a line comes with it
+// (heldBackEmpty); `send` answers no chat ID.
 //
 // Nothing is asked twice. A creation task or a message Meta turns down
 // fails the send `refused` and holds new chats a day (a pushback has held
@@ -60,10 +62,12 @@ import (
 // a new chat runs when CreateWhatsAppThreadTask's answer issues them. The
 // connector runs whatever Meta issues; mautrix-meta v0.2611.0 names none
 // of them (an LSIssueNewTask's kind is only in Meta's answer, as its
-// Context), so none is admitted: each is refused before the library,
-// counted on the diagnostics line, and the new chat goes on to its
-// message, as the connector goes on when CreateWhatsAppDM fails. A kind
-// joins this list only once a hand test has seen Meta issue it.
+// Context and queue name), so none is admitted: each is refused before the
+// library and written on the diagnostics line by its queue name, digits
+// made "#", and the new chat goes on to its message, as the connector goes
+// on when CreateWhatsAppDM fails. Whether skipping them is safe is not
+// known yet: a kind joins this list only once a hand test has seen Meta
+// issue it and Matthew has ruled on it.
 var newChatSubtasks = map[string]bool{}
 
 // newChatTask reports whether a task is one a new chat may ask: its two
@@ -212,6 +216,12 @@ func (m *Messenger) SendTo(ctx context.Context, o network.Outgoing) (string, str
 	if err != nil {
 		return "", "", errInternal
 	}
+	// From here until his message is taken, a listing of the person's
+	// thread does not store it (heldBackEmpty): the creation tasks make it
+	// on Meta before any message is in it.
+	if err := m.keep(pendingKey(person+oneToOneSuffix), id); err != nil {
+		return "", "", err
+	}
 	// No chat row yet: it is stored once Meta takes this message.
 	if err := m.st.PutOutgoing(Name, store.Outgoing{ID: id, ChatID: person + oneToOneSuffix, Kind: outMessage, Client: o.ClientID,
 		MadeMs: m.clock.Now().UnixMilli(), Request: body}); err != nil {
@@ -290,7 +300,7 @@ func (m *Messenger) deliverNew(id string, o store.Outgoing, req sendRequest) {
 			continue
 		}
 		if !newChatTask(sub) {
-			skipped = append(skipped, subtaskName(sub.GetLabel()))
+			skipped = append(skipped, subtaskName(sub))
 			continue
 		}
 		if _, ok := m.askNewChat(id, gen, w, sub); !ok {
@@ -299,7 +309,11 @@ func (m *Messenger) deliverNew(id string, o store.Outgoing, req sendRequest) {
 	}
 	if len(skipped) > 0 {
 		slices.Sort(skipped)
-		m.diagLine("new chat: " + strconv.Itoa(len(skipped)) + " follow-up tasks not asked: " + strings.Join(skipped, ", "))
+		m.diagLine("new chat: " + strconv.Itoa(len(skipped)) + " follow-up tasks not asked: " + strings.Join(skipped, "; "))
+	}
+	if !m.encryptedLive() {
+		m.fail(id, wire.NotConnected) // the encrypted side went while the thread was made: nothing sent
+		return
 	}
 
 	jid := watypes.NewJID(req.Person, watypes.MessengerServer)
@@ -338,6 +352,7 @@ func (m *Messenger) deliverNew(id string, o store.Outgoing, req sendRequest) {
 		m.forget(id) // sent, the chat not stored: unknown, never sent again
 		return
 	}
+	_ = m.keep(pendingKey(o.ChatID), "") // his line is in it: listings store it as any thread
 	ms := sent.Timestamp.UnixMilli()
 	if sent.Timestamp.IsZero() || ms <= 0 {
 		ms = m.clock.Now().UnixMilli()
@@ -395,14 +410,37 @@ func notReached(err error) bool {
 		errors.Is(err, whatsmeow.ErrClientIsNil)
 }
 
-// subtaskName is a follow-up task's kind as a word, for the diagnostics
-// line: the library's name for its label, else "unnamed". Never its
-// number or its payload.
-func subtaskName(label string) string {
-	for name, l := range socket.TaskLabels {
-		if l == label {
-			return name
+// subtaskName is a follow-up task's kind, for the diagnostics line: the
+// library's name for its label (else "unnamed") and Meta's queue name with
+// every run of digits made "#" (sanitize), so a hand test can see which
+// kinds Meta issues. Never its payload, an ID or a person's name.
+func subtaskName(t *table.LSIssueNewTask) string {
+	name := "unnamed"
+	for n, l := range socket.TaskLabels {
+		if l == t.GetLabel() {
+			name = n
 		}
 	}
-	return "unnamed"
+	queue := sanitize(t.QueueName)
+	if len(queue) > 80 {
+		queue = queue[:80]
+	}
+	return name + " (queue " + strconv.Quote(queue) + ")"
+}
+
+// pendingKey is the value that marks chat as a new chat's whose first
+// message isn't taken yet (its outbox row's ID).
+func pendingKey(chat string) string { return "ncpend." + chat }
+
+// heldBackEmpty reports whether chat is a new chat's one-to-one whose first
+// message has not been taken (still going, or failed or unclear) and that
+// the store doesn't hold: a listing must not store it with none of his
+// lines. It is stored when his message is taken, or when a line comes in
+// it.
+func (m *Messenger) heldBackEmpty(chat string) bool {
+	if !strings.HasSuffix(chat, oneToOneSuffix) || m.value(pendingKey(chat)) == "" {
+		return false
+	}
+	_, held := m.st.ChatFor(Name, chat)
+	return !held
 }

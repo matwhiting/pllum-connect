@@ -101,6 +101,19 @@ func (n *NewChats) Take() error {
 	return nil
 }
 
+// Give hands back one new chat counted today by a Take that turned out not
+// to start one (the person's own one-to-one was found after all). A count
+// that can't be read, or that belongs to an earlier day, is left as it is.
+func (n *NewChats) Give() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	day, count, err := n.day(n.Clock.Now())
+	if err != nil || count <= 0 || count > n.PerDay {
+		return
+	}
+	_ = n.Values.Keep(newChatDayKey, day+"\n"+strconv.Itoa(count-1))
+}
+
 // Hold stops new chats for NewChatHoldFor from now, kept with kind.
 func (n *NewChats) Hold(kind wire.Kind) {
 	n.mu.Lock()

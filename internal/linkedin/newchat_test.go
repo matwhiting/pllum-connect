@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"go.mau.fi/mautrix-linkedin/pkg/linkedingo"
+
 	"github.com/matwhiting/pllum-connect/internal/network"
 	"github.com/matwhiting/pllum-connect/internal/store"
 	"github.com/matwhiting/pllum-connect/internal/wire"
@@ -323,5 +325,24 @@ func TestLinkedInNewChatAsksNothingForAStranger(t *testing.T) {
 	}
 	if left := r.left(); left != network.LinkedInNewChatsPerDay {
 		t.Errorf("left %d, want nothing counted", left)
+	}
+}
+
+// LinkedIn answering with a conversation the store holds as a group keeps
+// the group as it is: his line lands in it, nothing is renamed or remade.
+func TestANewChatNeverRemakesAHeldGroup(t *testing.T) {
+	r := newChatRig(t, true, false)
+	r.f.newChatAnswer = func(participant, text string) (*linkedingo.MessageSentResponse, error) {
+		return r.f.sentNow(convURN(groupConv), linkedingo.SendMessageBody{Text: text}), nil
+	}
+	id, _, err := r.sendTo(bobID, "invented hello", "key-1")
+	if err != nil {
+		t.Fatalf("SendTo: %v", err)
+	}
+	if st := r.sendSettled(id); st.State != network.SendSent {
+		t.Fatalf("the send is %+v, want sent", st)
+	}
+	if c := r.chat(convURN(groupConv)); c.Kind != "group" || len(c.Participants) != 3 {
+		t.Errorf("the group is now %+v", c)
 	}
 }
