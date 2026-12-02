@@ -54,6 +54,10 @@ const (
 	// request).
 	DailyCap    Kind = "dailyCap"
 	NewChatHold Kind = "newChatHold"
+	// SearchLimit: a people search was not asked, because one is running,
+	// the hour's or the day's are used, or the network's searches are held
+	// (before any request). It may carry UntilMs.
+	SearchLimit Kind = "searchLimit"
 )
 
 // Kinds lists every kind of protocol 1.
@@ -62,15 +66,18 @@ var Kinds = []Kind{
 	NotOnNetwork, Refused, Unclear, RateLimited, TooLarge, MediaGone,
 	Unsupported, StoreKey, Outdated, Timeout, Internal,
 	Checkpoint, PinWrong, PinLimit, RegistrationUnclear,
-	DailyCap, NewChatHold,
+	DailyCap, NewChatHold, SearchLimit,
 }
 
 // Error is an error that carries only its kind, so nothing private can ride
-// along in its text. AttemptsRemaining is the one extra: on PinWrong, how many
-// tries are left before PinLimit, when the network knows.
+// along in its text. The extras are two numbers: AttemptsRemaining, on
+// PinWrong, how many tries are left before PinLimit, when the network knows;
+// and UntilMs, on SearchLimit, when another search may go (Unix ms), when
+// one will.
 type Error struct {
 	Kind              Kind
 	AttemptsRemaining *int
+	UntilMs           *int64
 }
 
 func (e *Error) Error() string { return string(e.Kind) }
@@ -80,6 +87,16 @@ func AttemptsOf(err error) *int {
 	var e *Error
 	if errors.As(err, &e) && e != nil && e.Kind == PinWrong {
 		return e.AttemptsRemaining
+	}
+	return nil
+}
+
+// UntilOf is the time another search may go that err carries, for a
+// SearchLimit only.
+func UntilOf(err error) *int64 {
+	var e *Error
+	if errors.As(err, &e) && e != nil && e.Kind == SearchLimit {
+		return e.UntilMs
 	}
 	return nil
 }
@@ -122,8 +139,9 @@ type Response struct {
 
 // ErrorBody is an error response's body.
 type ErrorBody struct {
-	Kind              Kind `json:"kind"`
-	AttemptsRemaining *int `json:"attemptsRemaining,omitempty"`
+	Kind              Kind   `json:"kind"`
+	AttemptsRemaining *int   `json:"attemptsRemaining,omitempty"`
+	UntilMs           *int64 `json:"untilMs,omitempty"`
 }
 
 // Empty is the result of a method that answers {}.

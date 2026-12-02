@@ -5,6 +5,7 @@ package network
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/matwhiting/pllum-connect/internal/meta"
 	"github.com/matwhiting/pllum-connect/internal/wire"
@@ -201,11 +202,11 @@ type NewGroupSender interface {
 	SendToGroup(ctx context.Context, m Outgoing) (messageID, chatID string, err error)
 }
 
-// QueueHolder is a network whose history queue and new chats another
-// network's pushback holds too: Instagram and Messenger are both Meta's
-// (one account provider, one Mac), so a pushback on either quiets both
-// queues and both networks' new chats. Holding one this way is the
-// receiving end only: it never passes the hold on.
+// QueueHolder is a network whose history queue, new chats and people
+// searches another network's pushback holds too: Instagram and Messenger
+// are both Meta's (one account provider, one Mac), so a pushback on either
+// quiets both queues and both networks' new chats and searches. Holding one
+// this way is the receiving end only: it never passes the hold on.
 type QueueHolder interface {
 	HoldQueue(kind wire.Kind)
 }
@@ -246,4 +247,32 @@ type Contact struct {
 // NotConnected.
 type ContactLister interface {
 	Contacts(ctx context.Context) ([]Contact, error)
+}
+
+// FoundPerson is one person a people search returned, as the network gave
+// them: ID is how the network names them (Instagram's ID, Messenger's
+// FBID, LinkedIn's member ID); Username and Detail may be empty. It lives
+// only in the request's memory: nothing of it is stored or logged.
+type FoundPerson struct {
+	ID, Name, Username, Detail string
+	Verified                   bool
+}
+
+// SearchesLeft is how many people searches the network may still make:
+// this rolling hour and this local day. Until is zero when one may go now,
+// else when the next may (a hold's end, the hour's oldest search plus an
+// hour, or the next local midnight, whichever is latest).
+type SearchesLeft struct {
+	Hour, Day int
+	Until     time.Time
+}
+
+// PeopleSearcher is a network that searches people as its own web app's
+// new-message typeahead does: one request per search, never retried,
+// counted by its Searches (at most one at a time, SearchesPerHour and
+// SearchesPerDay), and only when --people-search names it. query is already
+// CleanQuery's. SearchesLeft reads the counts and sends nothing.
+type PeopleSearcher interface {
+	SearchPeople(ctx context.Context, query string) ([]FoundPerson, error)
+	SearchesLeft() SearchesLeft
 }

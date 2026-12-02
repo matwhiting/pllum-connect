@@ -99,7 +99,7 @@ func (m *fakeMeta) namesSince(n int) []string {
 	var out []string
 	for _, c := range m.calls[n:] {
 		switch c.name {
-		case "FetchThreadID", "CreateGroup", "Upload", "SendMessage", "SendMedia", "SendReaction", "MarkRead", "MarkReadValidation",
+		case "FetchThreadID", "CreateGroup", "SearchUsers", "Upload", "SendMessage", "SendMedia", "SendReaction", "MarkRead", "MarkReadValidation",
 			"MuteThread", "Download", "PaginateMessages":
 			out = append(out, c.name)
 		}
@@ -613,7 +613,8 @@ func TestMuteForeverAndUnmute(t *testing.T) {
 // The adapter can make exactly the writes the global constraints allow,
 // and nothing else: igWriter is its way to write, igDownloader holds no
 // write, and igClient (the reads) holds one: CreateGroup, a new group's
-// alone (newgroup.go).
+// alone (newgroup.go). Its SearchUsers is a read, people search's alone
+// (search.go; TestOnlySearchPeopleAsksSearchUsers).
 func TestOnlyTheAllowedWritesExist(t *testing.T) {
 	names := func(v any) []string {
 		typ := reflect.TypeOf(v).Elem()
@@ -632,7 +633,7 @@ func TestOnlyTheAllowedWritesExist(t *testing.T) {
 		t.Errorf("igDownloader has %v, want only Download", got)
 	}
 	for _, m := range names((*igClient)(nil)) {
-		if m == "CreateGroup" {
+		if m == "CreateGroup" || m == "SearchUsers" {
 			continue
 		}
 		for _, w := range []string{"Send", "Mark", "Mute", "Upload", "Edit", "Unsend", "Delete", "Pin", "Typing", "Block", "Leave", "Add", "Remove", "Accept", "Register", "Create", "Search", "Rename", "Set"} {

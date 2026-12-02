@@ -220,13 +220,20 @@ type Messenger struct {
 	bq       *network.Backlog
 	bqGen    int
 	bqRuns   atomic.Int32
-	metaPeer network.QueueHolder // Instagram's queue and new chats, which Meta's pushback here holds too
+	metaPeer network.QueueHolder // Instagram's queue, new chats and people searches, which Meta's pushback here holds too
 
 	// New chats (newchat.go), with WithNewChats only: nil without, and
 	// then none is started. ncmu makes them one at a time, from the
 	// repeat check to the kept send.
 	newChats *network.NewChats
 	ncmu     sync.Mutex
+
+	// People search (search.go). searches is always there, so a Meta
+	// pushback holds searches a day whether or not search is on (a later
+	// start with --people-search messenger finds the hold); peopleSearch
+	// (WithPeopleSearch) is whether one may be asked.
+	searches     *network.Searches
+	peopleSearch bool
 
 	// testPrep, set only by tests, sees each encrypted message before it is
 	// worked out.
@@ -279,6 +286,7 @@ func New(st *store.Store, dir string, key [32]byte, emit network.Emit) *Messenge
 		Sleep: func(ctx context.Context, d time.Duration) error { return m.clock.Sleep(ctx, d) },
 	}
 	m.sess = &meta.Session{Page: meta.FacebookPage, Pace: m.pace, Values: m.values, KindOf: kindOf, Terminal: terminal}
+	m.searches = &network.Searches{Values: m.values, Clock: networkClock{m}, Dir: dir, Name: Name}
 	m.sends.outbox = network.Outbox{Begin: m.beginSends, End: m.work.Done, Deliver: func(_ context.Context, id string) { m.deliver(id) },
 		Stopped: m.failStopped, Busy: func(d int) { m.sends.busy.Add(int64(d)) }}
 	return m

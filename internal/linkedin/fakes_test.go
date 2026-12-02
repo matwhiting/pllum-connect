@@ -141,6 +141,11 @@ type fakeLinkedIn struct {
 	newGroupAnswer func(participants []string, text string) (*linkedingo.MessageSentResponse, error)
 	// download, when set, answers DownloadHTTP; otherwise an empty 200.
 	download func(url string) (*http.Response, error)
+	// search, when set, answers Search (after it is recorded and any error
+	// set for it given); otherwise no one is found. searches are the
+	// search words each Search was given.
+	search   func(keywords string) ([]linkedingo.SearchResult, error)
+	searches []string
 }
 
 // sentMessage is one SendMessage call's arguments.
@@ -544,6 +549,22 @@ func (c *fakeClient) NewGroupChat(ctx context.Context, participants []linkedingo
 	return c.f.sentNow(convURN(9002), linkedingo.SendMessageBody{Text: text}), nil
 }
 
+func (c *fakeClient) Search(ctx context.Context, keywords string) ([]linkedingo.SearchResult, error) {
+	c.f.enter()
+	defer c.f.leave()
+	c.f.mu.Lock()
+	c.f.searches = append(c.f.searches, keywords)
+	answer := c.f.search
+	c.f.mu.Unlock()
+	if err := c.f.record(c, "Search", keywords); err != nil {
+		return nil, err
+	}
+	if answer != nil {
+		return answer(keywords)
+	}
+	return []linkedingo.SearchResult{}, nil
+}
+
 func (c *fakeClient) UploadMedia(ctx context.Context, t linkedingo.MediaUploadType, filename, contentType string, size int, r io.Reader) (linkedingo.URN, error) {
 	data, _ := io.ReadAll(r)
 	c.f.mu.Lock()
@@ -635,6 +656,9 @@ type rig struct {
 	// and newGroups with new groups (--new-groups linkedin).
 	newChats  bool
 	newGroups bool
+	// peopleSearch makes each network with people search
+	// (--people-search linkedin).
+	peopleSearch bool
 }
 
 func newRig(t *testing.T) *rig {
@@ -660,6 +684,9 @@ func (r *rig) restart() {
 	}
 	r.ev = &events{}
 	r.l = New(r.st, r.dir, testKey, r.ev.Emit, Options{NewClient: r.f.newClient, Clock: r.clock, HistoryQueue: r.queue, NewChats: r.newChats, NewGroups: r.newGroups})
+	if r.peopleSearch {
+		r.l.WithPeopleSearch()
+	}
 	if r.queue {
 		r.qc = &queueClock{fakeClock: r.clock}
 		r.l.bq.Clock = r.qc

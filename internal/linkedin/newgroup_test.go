@@ -777,3 +777,53 @@ func TestAskWhenAsksNothingOnceMayFails(t *testing.T) {
 		t.Errorf("askWhen during a pause: ran %v, asked %v, may read %v, err %v", ran, asked, mayAsked, err)
 	}
 }
+
+// New chats and new groups refuse under any of LinkedIn's pushback holds,
+// whichever feature wrote it and whether or not new chats were on then: a
+// pushback met with nothing else on (which holds searches), the history
+// queue's hold. A plain search refusal holds searches alone.
+func TestLinkedInNewChatsHoldUnderAnyPushbackHold(t *testing.T) {
+	plant := func(key string, kind wire.Kind) func(r *rig) {
+		return func(r *rig) {
+			r.keep(key, fmt.Sprintf("%d\n%s", r.clock.Now().Add(20*time.Hour).UnixMilli(), kind))
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		hold func(r *rig) // with new chats off
+		held bool
+	}{
+		{"a pushback with nothing on", func(r *rig) { r.l.queuePushedBack(wire.RateLimited) }, true},
+		{"the queue's hold", plant("hq.hold", wire.RateLimited), true},
+		{"a search pushback's hold", plant("ps.hold", wire.RateLimited), true},
+		{"a search refusal's hold", plant("ps.hold", wire.Refused), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := groupRig(t, false, false, false) // new chats off
+			tc.hold(r)
+			r.newChats, r.newGroups = true, true
+			r.restart()
+			r.live()
+			if !tc.held {
+				if r.l.newChats.Left() != network.LinkedInNewChatsPerDay || r.groupsLeft() != network.LinkedInNewGroupsPerDay {
+					t.Errorf("%d new chats and %d groups left, want them untouched", r.l.newChats.Left(), r.groupsLeft())
+				}
+				return
+			}
+			if r.l.newChats.Left() != 0 || r.groupsLeft() != 0 {
+				t.Errorf("%d new chats and %d groups left during the hold, want none", r.l.newChats.Left(), r.groupsLeft())
+			}
+			n := len(r.f.callsNow())
+			if _, _, err := r.sendTo(bobID, "invented hello", "key-1"); wire.KindOf(err) != wire.NewChatHold {
+				t.Errorf("a new chat during the hold gave %v, want newChatHold", err)
+			}
+			if _, _, err := r.sendGroup("invented hello", "key-2", bobID, carolID); wire.KindOf(err) != wire.NewChatHold {
+				t.Errorf("a new group during the hold gave %v, want newChatHold", err)
+			}
+			r.idle()
+			if got := r.f.namesSince(n); len(got) != 0 {
+				t.Errorf("asked %v during the hold", got)
+			}
+		})
+	}
+}

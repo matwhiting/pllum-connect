@@ -108,9 +108,12 @@ type fakeMeta struct {
 	// madeGroupChat(n) for the n-th asked, named in both of the answer's
 	// places).
 	createGroup func(req *slidetypes.CreateGroupRequest) (*slidetypes.CreateGroupResponse, error)
-	errs        map[string]error
-	files       map[string]fakeFile
-	olderThan   []string
+	// search answers SearchUsers (nil: no one found); errs["SearchUsers"]
+	// fails it.
+	search    func(query string) (*slidetypes.SearchResponse, error)
+	errs      map[string]error
+	files     map[string]fakeFile
+	olderThan []string
 
 	// hook, when set, runs inside every call once it is recorded (outside
 	// the fake's lock): a test can hold a request in flight with it.
@@ -174,7 +177,7 @@ func (m *fakeMeta) requests() []call {
 	var out []call
 	for _, c := range m.calls {
 		switch c.name {
-		case "LoadIndex", "PaginateMailbox", "GetThread", "PaginateMessages", "FetchThreadID", "CreateGroup",
+		case "LoadIndex", "PaginateMailbox", "GetThread", "PaginateMessages", "FetchThreadID", "CreateGroup", "SearchUsers",
 			"SendMessage", "SendMedia", "SendReaction", "MarkRead", "MarkReadValidation", "MuteThread", "Upload", "Download":
 			out = append(out, c)
 		}
@@ -380,6 +383,20 @@ func (c *fakeIG) CreateGroup(ctx context.Context, req *slidetypes.CreateGroupReq
 	resp.Data.ID = madeGroupChat(c.m.count("CreateGroup"))
 	resp.Data.Thread = &slidetypes.FolderOnlyThread{ThreadKey: resp.Data.ID, ID: resp.Data.ID, ThreadSubtype: "invented"}
 	return resp, nil
+}
+
+func (c *fakeIG) SearchUsers(ctx context.Context, query string) (*slidetypes.SearchResponse, error) {
+	c.m.record("SearchUsers", query)
+	if err := c.m.errFor("SearchUsers"); err != nil {
+		return nil, c.fail(ctx, err)
+	}
+	c.m.mu.Lock()
+	f := c.m.search
+	c.m.mu.Unlock()
+	if f != nil {
+		return f(query)
+	}
+	return &slidetypes.SearchResponse{}, nil
 }
 
 // sentID is the message ID the fake Meta gives a send with this offline

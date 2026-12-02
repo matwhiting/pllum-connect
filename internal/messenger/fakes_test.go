@@ -874,7 +874,7 @@ type fakeWriter struct{ f *fakeMeta }
 
 // taskName is a task's type, as the fake records it.
 func taskName(task socket.Task) string {
-	switch task.(type) {
+	switch t := task.(type) {
 	case *socket.SendMessageTask:
 		return "SendMessageTask"
 	case *socket.SendReactionTask:
@@ -889,6 +889,11 @@ func taskName(task socket.Task) string {
 		return "CreateWhatsAppThreadTask"
 	case *table.LSIssueNewTask:
 		return "LSIssueNewTask"
+	case *socket.SearchUserTask:
+		if t.Secondary {
+			return "SearchUserSecondaryTask"
+		}
+		return "SearchUserTask"
 	}
 	return fmt.Sprintf("%T", task)
 }

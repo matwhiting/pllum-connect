@@ -60,6 +60,9 @@ func run(args []string) int {
 	// --new-groups lets the networks it names start a group with his first
 	// message: off for each unless named.
 	newGroupsList := flags.String("new-groups", "", "the networks that may start new groups: whatsapp, instagram, messenger, linkedin")
+	// --people-search lets the networks it names search people when Pllum
+	// asks: off for each unless named.
+	peopleSearchList := flags.String("people-search", "", "the networks that may search people: instagram, messenger, linkedin")
 	if err := flags.Parse(args); err != nil || *data == "" || flags.NArg() != 0 {
 		return exitUsage
 	}
@@ -68,6 +71,10 @@ func run(args []string) int {
 		return exitUsage
 	}
 	newGroups, ok := parseNewGroups(*newGroupsList, newChats)
+	if !ok {
+		return exitUsage
+	}
+	peopleSearch, ok := parsePeopleSearch(*peopleSearchList)
 	if !ok {
 		return exitUsage
 	}
@@ -103,9 +110,11 @@ func run(args []string) int {
 			return store.Open(dir, key)
 		},
 		Networks: func(st *store.Store, dir string, key [32]byte, emit network.Emit) []network.Network {
-			return networks(st, dir, key, emit, options{gate: *gate, historyQueue: *historyQueue, newChats: newChats, newGroups: newGroups})
+			return networks(st, dir, key, emit, options{gate: *gate, historyQueue: *historyQueue, newChats: newChats, newGroups: newGroups,
+				peopleSearch: peopleSearch})
 		},
-		Gate: *gate,
+		Gate:         *gate,
+		PeopleSearch: peopleSearch,
 	}
 	if err := server.Serve(ctx, os.Stdin, os.Stdout, deps); err != nil {
 		return exitFailed
@@ -121,6 +130,11 @@ type options struct {
 	// newGroups (--new-groups) are the networks that may start a new group;
 	// each network reads its own name here and turns its groups on.
 	newGroups map[string]bool
+	// peopleSearch (--people-search) are the networks that may search
+	// people; each network that can reads its own name here and turns its
+	// search on. The server also answers searchPeople and searchesLeft only
+	// on these (server.Deps.PeopleSearch).
+	peopleSearch map[string]bool
 }
 
 // newChatNetworks are the networks --new-chats may name. WhatsApp's new
@@ -131,13 +145,31 @@ var newChatNetworks = map[string]bool{instagram.Name: true, messenger.Name: true
 // around a name allowed); ok is false for any other name, or an empty one
 // in a list.
 func parseNewChats(list string) (map[string]bool, bool) {
+	return parseNetworks(list, newChatNetworks)
+}
+
+// peopleSearchNetworks are the networks --people-search may name: those
+// with a people search. WhatsApp has none.
+var peopleSearchNetworks = map[string]bool{instagram.Name: true, messenger.Name: true, linkedin.Name: true}
+
+// parsePeopleSearch reads --people-search, a comma list of
+// peopleSearchNetworks (spaces around a name allowed); ok is false for any
+// other name, or an empty one in a list.
+func parsePeopleSearch(list string) (map[string]bool, bool) {
+	return parseNetworks(list, peopleSearchNetworks)
+}
+
+// parseNetworks reads a comma list of the networks allowed names (spaces
+// around a name allowed); ok is false for any other name, or an empty one
+// in a list.
+func parseNetworks(list string, allowed map[string]bool) (map[string]bool, bool) {
 	out := map[string]bool{}
 	if list == "" {
 		return out, true
 	}
 	for _, name := range strings.Split(list, ",") {
 		name = strings.TrimSpace(name)
-		if !newChatNetworks[name] {
+		if !allowed[name] {
 			return nil, false
 		}
 		out[name] = true
@@ -183,7 +215,8 @@ func parseNewGroups(list string, newChats map[string]bool) (map[string]bool, boo
 // opts.historyQueue (--history-queue) gives Instagram, Messenger and
 // LinkedIn their background history queue, which none runs without it;
 // opts.newChats (--new-chats) lets each network it names start new chats,
-// and opts.newGroups (--new-groups) new groups.
+// opts.newGroups (--new-groups) new groups, and opts.peopleSearch
+// (--people-search) search people.
 func networks(st *store.Store, dir string, key [32]byte, emit network.Emit, opts options) []network.Network {
 	// One media folder, counted once, for every network.
 	media := mediacache.New(dir, key)
@@ -205,24 +238,28 @@ func networks(st *store.Store, dir string, key [32]byte, emit network.Emit, opts
 	if opts.newChats[messenger.Name] {
 		m.WithNewChats()
 	}
-	if opts.historyQueue || opts.newChats[instagram.Name] || opts.newChats[messenger.Name] {
-		// Both are Meta's: a pushback on either holds both queues and both
-		// networks' new chats.
-		ig.HoldWith(m)
-		m.HoldWith(ig)
+	if opts.peopleSearch[instagram.Name] {
+		ig.WithPeopleSearch()
 	}
+	if opts.peopleSearch[messenger.Name] {
+		m.WithPeopleSearch()
+	}
+	// Both are Meta's: a pushback on either holds both queues and both
+	// networks' new chats and people searches, whatever the flags, so a
+	// hold met while a feature is off still holds it once it is on.
+	ig.HoldWith(m)
+	m.HoldWith(ig)
 	wa := whatsapp.New(st, dir, key, emit.For(whatsapp.Name)).WithMedia(media)
 	if opts.newGroups[whatsapp.Name] {
 		wa.WithNewGroups()
 	}
-	return []network.Network{
-		wa,
-		ig,
-		m,
-		// Its groups need its new chats (Options.NewGroups alone turns nothing on).
-		linkedin.New(st, dir, key, emit.For(linkedin.Name), linkedin.Options{Media: media, HistoryQueue: opts.historyQueue,
-			NewChats: opts.newChats[linkedin.Name], NewGroups: opts.newGroups[linkedin.Name]}),
+	// Its groups need its new chats (Options.NewGroups alone turns nothing on).
+	li := linkedin.New(st, dir, key, emit.For(linkedin.Name), linkedin.Options{Media: media, HistoryQueue: opts.historyQueue,
+		NewChats: opts.newChats[linkedin.Name], NewGroups: opts.newGroups[linkedin.Name]})
+	if opts.peopleSearch[linkedin.Name] {
+		li.WithPeopleSearch()
 	}
+	return []network.Network{wa, ig, m, li}
 }
 
 var errLocked = errors.New("locked")

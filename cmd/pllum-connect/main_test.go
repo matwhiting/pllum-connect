@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/matwhiting/pllum-connect/internal/instagram"
+	"github.com/matwhiting/pllum-connect/internal/linkedin"
 	"github.com/matwhiting/pllum-connect/internal/messenger"
 	"github.com/matwhiting/pllum-connect/internal/network"
 	"github.com/matwhiting/pllum-connect/internal/store"
@@ -238,8 +239,9 @@ func TestTheHistoryQueueIsOffWithoutTheFlag(t *testing.T) {
 	}
 }
 
-// With the queue or Meta's new chats, a Meta pushback on Instagram holds
-// Messenger's queue and new chats and the other way round.
+// Whatever the flags, a Meta pushback on Instagram holds Messenger's
+// queue, new chats and people searches and the other way round: a hold
+// written while a feature is off still holds it once it is turned on.
 func TestTheMetaQueuesHoldEachOther(t *testing.T) {
 	dir := t.TempDir()
 	var key [32]byte
@@ -249,28 +251,76 @@ func TestTheMetaQueuesHoldEachOther(t *testing.T) {
 	}
 	defer st.Close()
 	emit := network.Emit(func(map[string]any) {})
-	for _, tc := range []struct {
-		opts options
-		on   bool
-	}{
-		{options{}, false},
-		{options{newChats: map[string]bool{"linkedin": true}}, false},
-		{options{historyQueue: true}, true},
-		{options{newChats: map[string]bool{"instagram": true}}, true},
-		{options{newChats: map[string]bool{"messenger": true}}, true},
+	for _, opts := range []options{
+		{},
+		{newChats: map[string]bool{"linkedin": true}},
+		{historyQueue: true},
+		{newChats: map[string]bool{"instagram": true}},
+		{newChats: map[string]bool{"messenger": true}},
+		{peopleSearch: map[string]bool{"linkedin": true}},
+		{peopleSearch: map[string]bool{"instagram": true}},
+		{peopleSearch: map[string]bool{"messenger": true}},
 	} {
 		byName := map[string]network.Network{}
-		for _, n := range networks(st, dir, key, emit, tc.opts) {
+		for _, n := range networks(st, dir, key, emit, opts) {
 			byName[n.Name()] = n
 			defer n.Stop()
 		}
 		ig, m := byName["instagram"].(*instagram.Instagram), byName["messenger"].(*messenger.Messenger)
-		switch {
-		case tc.on && (ig.HeldWith() != network.QueueHolder(m) || m.HeldWith() != network.QueueHolder(ig)):
-			t.Errorf("%+v: Instagram holds %v and Messenger %v, want each other", tc.opts, ig.HeldWith(), m.HeldWith())
-		case !tc.on && (ig.HeldWith() != nil || m.HeldWith() != nil):
-			t.Errorf("%+v: a Meta network holds another's", tc.opts)
+		if ig.HeldWith() != network.QueueHolder(m) || m.HeldWith() != network.QueueHolder(ig) {
+			t.Errorf("%+v: Instagram holds %v and Messenger %v, want each other", opts, ig.HeldWith(), m.HeldWith())
 		}
+	}
+}
+
+// Started with no flag at all, a Meta pushback on either network holds the
+// other's people searches: started again within the day with
+// --people-search naming the other, it has none left until the hold ends.
+func TestAMetaPushbackWithNoFlagsHoldsTheOthersSearches(t *testing.T) {
+	for _, pushed := range []string{"instagram", "messenger"} {
+		t.Run(pushed, func(t *testing.T) {
+			dir := t.TempDir()
+			var key [32]byte
+			st, err := store.Open(dir, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			emit := network.Emit(func(map[string]any) {})
+			byName := map[string]network.Network{}
+			for _, n := range networks(st, dir, key, emit, options{}) {
+				byName[n.Name()] = n
+			}
+			ig, m := byName["instagram"].(*instagram.Instagram), byName["messenger"].(*messenger.Messenger)
+			other := "messenger"
+			// What a pushback on the network does to the other Meta network.
+			if pushed == "instagram" {
+				if ig.HeldWith() == nil {
+					t.Fatalf("Instagram holds no other network with no flags")
+				}
+				ig.HeldWith().HoldQueue(wire.RateLimited)
+			} else {
+				other = "instagram"
+				if m.HeldWith() == nil {
+					t.Fatalf("Messenger holds no other network with no flags")
+				}
+				m.HeldWith().HoldQueue(wire.RateLimited)
+			}
+			for _, n := range byName {
+				n.Stop()
+			}
+
+			for _, n := range networks(st, dir, key, emit, options{peopleSearch: map[string]bool{other: true}}) {
+				defer n.Stop()
+				if n.Name() != other {
+					continue
+				}
+				left := n.(network.PeopleSearcher).SearchesLeft()
+				if left.Hour != 0 || left.Day != 0 || left.Until.Before(time.Now().Add(23*time.Hour)) {
+					t.Errorf("%s's searches left after %s's pushback: %+v, want none for a day", other, pushed, left)
+				}
+			}
+		})
 	}
 }
 
@@ -628,4 +678,183 @@ func groupsAnswer(t *testing.T, nets []network.Network, want func(name string) w
 		}
 	}
 	return tried
+}
+
+// askHelper runs the helper with args, says hello, sends each request line
+// (its id the line's index as "r<i>"), and returns each answer by id and
+// what it wrote on standard error.
+func askHelper(t *testing.T, bin string, args []string, requests ...string) (map[string]string, int) {
+	t.Helper()
+	cmd := exec.Command(bin, append([]string{"--data", filepath.Join(t.TempDir(), "connect")}, args...)...)
+	in := `{"id":"h","method":"hello","params":{"protocol":1,"storeKey":"` + testKeyHex + `","app":"0.0.1-test"}}` + "\n"
+	for i, r := range requests {
+		in += `{"id":"r` + string(rune('0'+i)) + `",` + r + "}\n"
+	}
+	cmd.Stdin = strings.NewReader(in)
+	var out, errOut bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("%v: the helper ended with %v", args, err)
+	}
+	answers := map[string]string{}
+	for _, line := range strings.Split(out.String(), "\n") {
+		for i := range requests {
+			id := `"id":"r` + string(rune('0'+i)) + `"`
+			if strings.Contains(line, id) {
+				answers["r"+string(rune('0'+i))] = line
+			}
+		}
+	}
+	return answers, errOut.Len()
+}
+
+// Without --people-search no network searches: searchPeople and
+// searchesLeft are unsupported on every one, and the flag names none.
+func TestPeopleSearchIsOffByDefault(t *testing.T) {
+	if names, ok := parsePeopleSearch(""); !ok || len(names) != 0 {
+		t.Errorf("no --people-search named %v, %v; want none", names, ok)
+	}
+	bin := buildHelper(t)
+	var requests []string
+	for _, n := range []string{"whatsapp", "instagram", "messenger", "linkedin"} {
+		requests = append(requests,
+			`"method":"searchPeople","params":{"network":"`+n+`","query":"sam lee"}`,
+			`"method":"searchesLeft","params":{"network":"`+n+`"}`)
+	}
+	answers, stderr := askHelper(t, bin, nil, requests...)
+	for i, r := range requests {
+		if a := answers["r"+string(rune('0'+i))]; !strings.Contains(a, `"kind":"unsupported"`) {
+			t.Errorf("without --people-search, %s answered %q, want unsupported", r, a)
+		}
+	}
+	if stderr != 0 {
+		t.Errorf("the helper wrote %d bytes to stderr, want none", stderr)
+	}
+}
+
+// --people-search instagram reaches Instagram's search (notConnected, as
+// nothing is signed in); without it Instagram's stays unsupported.
+func TestPeopleSearchInstagramTurnsOnInstagramsSearch(t *testing.T) {
+	dir := t.TempDir()
+	var key [32]byte
+	st, err := store.Open(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	emit := network.Emit(func(map[string]any) {})
+	for _, on := range []bool{false, true} {
+		for _, n := range networks(st, dir, key, emit, options{peopleSearch: map[string]bool{"instagram": on}}) {
+			defer n.Stop()
+			ig, ok := n.(*instagram.Instagram)
+			if !ok {
+				continue
+			}
+			if err := ig.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			want := wire.Unsupported
+			if on {
+				want = wire.NotConnected
+			}
+			if _, err := ig.SearchPeople(context.Background(), "invented query"); wire.KindOf(err) != want {
+				t.Errorf("--people-search instagram %v: SearchPeople gave %v, want %s", on, err, want)
+			}
+		}
+	}
+}
+
+// --people-search messenger reaches Messenger's search (notConnected, as
+// nothing is signed in); without it Messenger's stays unsupported.
+func TestPeopleSearchMessengerTurnsOnMessengersSearch(t *testing.T) {
+	dir := t.TempDir()
+	var key [32]byte
+	st, err := store.Open(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	emit := network.Emit(func(map[string]any) {})
+	for _, on := range []bool{false, true} {
+		for _, n := range networks(st, dir, key, emit, options{peopleSearch: map[string]bool{"messenger": on}}) {
+			defer n.Stop()
+			m, ok := n.(*messenger.Messenger)
+			if !ok {
+				continue
+			}
+			if err := m.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			want := wire.Unsupported
+			if on {
+				want = wire.NotConnected
+			}
+			if _, err := m.SearchPeople(context.Background(), "invented query"); wire.KindOf(err) != want {
+				t.Errorf("--people-search messenger %v: SearchPeople gave %v, want %s", on, err, want)
+			}
+		}
+	}
+}
+
+// --people-search linkedin reaches LinkedIn's search (notConnected, as
+// nothing is signed in); without it LinkedIn's stays unsupported.
+func TestPeopleSearchLinkedInTurnsOnLinkedInsSearch(t *testing.T) {
+	dir := t.TempDir()
+	var key [32]byte
+	st, err := store.Open(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	emit := network.Emit(func(map[string]any) {})
+	for _, on := range []bool{false, true} {
+		for _, n := range networks(st, dir, key, emit, options{peopleSearch: map[string]bool{"linkedin": on}}) {
+			defer n.Stop()
+			li, ok := n.(*linkedin.LinkedIn)
+			if !ok {
+				continue
+			}
+			if err := li.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			want := wire.Unsupported
+			if on {
+				want = wire.NotConnected
+			}
+			if _, err := li.SearchPeople(context.Background(), "invented query"); wire.KindOf(err) != want {
+				t.Errorf("--people-search linkedin %v: SearchPeople gave %v, want %s", on, err, want)
+			}
+		}
+	}
+}
+
+func TestUnknownPeopleSearchNetworkStopsTheStart(t *testing.T) {
+	for list, want := range map[string]bool{
+		"instagram": true, "instagram,messenger,linkedin": true, "messenger, linkedin": true, "": true,
+		"whatsapp": false, "instagram,email": false, "Instagram": false, "instagram,": false, ",": false, "imessage": false,
+	} {
+		names, ok := parsePeopleSearch(list)
+		if ok != want {
+			t.Errorf("--people-search %q accepted %v, want %v", list, ok, want)
+		}
+		if ok && list == "messenger, linkedin" && (len(names) != 2 || !names["messenger"] || !names["linkedin"]) {
+			t.Errorf("--people-search %q named %v", list, names)
+		}
+	}
+	bin := buildHelper(t)
+	cmd := exec.Command(bin, "--data", filepath.Join(t.TempDir(), "connect"), "--people-search", "instagram,messenger,linkedin")
+	cmd.Stdin = strings.NewReader("")
+	var errOut bytes.Buffer
+	cmd.Stderr = &errOut
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("--people-search instagram,messenger,linkedin ended with %v, want exit 0", err)
+	}
+	if errOut.Len() != 0 {
+		t.Errorf("the helper wrote %d bytes to stderr, want none", errOut.Len())
+	}
+	err := exec.Command(bin, "--data", filepath.Join(t.TempDir(), "connect"), "--people-search", "whatsapp").Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 2 {
+		t.Errorf("--people-search whatsapp ended with %v, want exit code 2", err)
+	}
 }

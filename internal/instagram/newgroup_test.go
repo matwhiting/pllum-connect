@@ -610,7 +610,9 @@ func TestInstagramGroupNeverRenamesOrSearches(t *testing.T) {
 			t.Errorf("a new group asked %s", c.name)
 		}
 	}
-	forbidden := []string{"EditGroupTitle", "SearchUsers", "GetUserForNewDM", "AddParticipants", "RemoveParticipant", "LeaveThread"}
+	// SearchUsers is the client's for people search alone
+	// (TestOnlySearchPeopleAsksSearchUsers); a group never asks it (above).
+	forbidden := []string{"EditGroupTitle", "GetUserForNewDM", "AddParticipants", "RemoveParticipant", "LeaveThread"}
 	for _, typ := range []reflect.Type{reflect.TypeFor[igClient](), reflect.TypeFor[igWriter]()} {
 		for i := range typ.NumMethod() {
 			name := typ.Method(i).Name
@@ -948,4 +950,58 @@ func (h *harness) holdFirst(name string) (release func()) {
 func (h *harness) waitFor(name string) {
 	h.t.Helper()
 	eventually(h.t, name+" to be asked", func() bool { return h.m.count(name) > 0 })
+}
+
+// New chats and new groups refuse under any of Instagram's pushback holds,
+// whichever feature wrote it and whether or not new chats were on then: a
+// Meta pushback met with nothing else on (which holds searches), the
+// history queue's hold. A plain search refusal holds searches alone.
+func TestInstagramNewChatsHoldUnderAnyPushbackHold(t *testing.T) {
+	plant := func(key string, kind wire.Kind) func(h *harness) {
+		return func(h *harness) {
+			until := h.clock.Now().Add(20 * time.Hour).UnixMilli()
+			if err := h.st.PutNetworkValue(Name, key, strconv.FormatInt(until, 10)+"\n"+string(kind)); err != nil {
+				h.t.Fatal(err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		hold func(h *harness) // with new chats off
+		held bool
+	}{
+		{"a pushback with nothing on", func(h *harness) { h.g.queuePushedBack(wire.RateLimited) }, true},
+		{"the queue's hold", plant("hq.hold", wire.Checkpoint), true},
+		{"a search pushback's hold", plant("ps.hold", wire.RateLimited), true},
+		{"a search refusal's hold", plant("ps.hold", wire.Refused), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "connect")
+			h := openHarness(t, dir, nil) // new chats off
+			tc.hold(h)
+			m := h.m
+			h.close()
+
+			h2 := groupHarnessIn(t, dir, m, withNewGroups)
+			if !tc.held {
+				if h2.left() != network.InstagramNewChatsPerDay || h2.groupsLeft() != network.InstagramNewGroupsPerDay {
+					t.Errorf("%d new chats and %d groups left, want them untouched", h2.left(), h2.groupsLeft())
+				}
+				return
+			}
+			if h2.left() != 0 || h2.groupsLeft() != 0 {
+				t.Errorf("%d new chats and %d groups left during the hold, want none", h2.left(), h2.groupsLeft())
+			}
+			n := h2.m.mark()
+			if _, _, err := h2.sendTo(bobIG, "invented hello", "client-invented-1"); wire.KindOf(err) != wire.NewChatHold {
+				t.Errorf("a new chat during the hold gave %v, want newChatHold", err)
+			}
+			if _, _, err := h2.sendGroup("invented hello", "client-invented-2", bobIG, carolIG); wire.KindOf(err) != wire.NewChatHold {
+				t.Errorf("a new group during the hold gave %v, want newChatHold", err)
+			}
+			if got := h2.m.namesSince(n); len(got) != 0 {
+				t.Errorf("asked %v during the hold", got)
+			}
+		})
+	}
 }

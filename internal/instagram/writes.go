@@ -134,13 +134,16 @@ func writerFor(c igClient) igWriter {
 	return nil
 }
 
-// The send mutations, and a new group's create, are asked once: the
-// library's retries would POST the same message (or make the group) again
-// after a slow answer, a broken connection or a 5xx, and that Meta drops
-// the copy (same offline threading ID) is unproven. GraphQLDocs is a map
-// of values, so each doc is copied, flagged and stored back.
+// The send mutations, a new group's create and a people search are asked
+// once: the library's retries would POST the same message (or make the
+// group) again after a slow answer, a broken connection or a 5xx, and that
+// Meta drops the copy (same offline threading ID) is unproven; a search
+// asked again by itself is a pattern instagram.com's picker never makes.
+// GraphQLDocs is a map of values, so each doc is copied, flagged and
+// stored back.
 func init() {
-	for _, name := range []string{"IGDirectTextSendMutation", "IGDirectMediaSendMutation", "useCreateOpenGroupThreadOffMsysMutation"} {
+	for _, name := range []string{"IGDirectTextSendMutation", "IGDirectMediaSendMutation", "useCreateOpenGroupThreadOffMsysMutation",
+		"IGDOmniPickerSearchResultsListQuery"} {
 		doc := graphql.GraphQLDocs[name]
 		doc.NoRetry = true
 		graphql.GraphQLDocs[name] = doc
