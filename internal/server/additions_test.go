@@ -936,12 +936,25 @@ type searchNetwork struct {
 	found   []network.FoundPerson
 	err     error
 	left    network.SearchesLeft
+	// started, when set, is told of each search as it begins, and hold,
+	// when set, keeps it running until it is closed.
+	started chan struct{}
+	hold    chan struct{}
 }
 
 func (n *searchNetwork) SearchPeople(ctx context.Context, query string) ([]network.FoundPerson, error) {
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	n.queries = append(n.queries, query)
+	started, hold := n.started, n.hold
+	n.mu.Unlock()
+	if started != nil {
+		started <- struct{}{}
+	}
+	if hold != nil {
+		<-hold
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	return n.found, n.err
 }
 
@@ -1106,5 +1119,56 @@ func TestSearchLimitCarriesUntilMs(t *testing.T) {
 				t.Errorf("untilMs = %v, want %v", body["untilMs"], tc.untilMs)
 			}
 		}
+	}
+}
+
+// One people search at a time across every network, not only per network:
+// while one network's search runs, another network's is searchLimit (with
+// no untilMs) and that network is asked nothing; once it ends, the next
+// goes.
+func TestOneSearchAtATimeAcrossNetworks(t *testing.T) {
+	ig := &searchNetwork{fakeNetwork: &fakeNetwork{name: "instagram"}, started: make(chan struct{}, 1), hold: make(chan struct{})}
+	m := &searchNetwork{fakeNetwork: &fakeNetwork{name: "messenger"}}
+	h := startNetsDeps(t, func(emit network.Emit) []network.Network {
+		ig.rawEmit, ig.emit = emit, emit.For("instagram")
+		m.rawEmit, m.emit = emit, emit.For("messenger")
+		return []network.Network{ig, m}
+	}, nil, nil, func(d *Deps) {
+		d.PeopleSearch = map[string]bool{"instagram": true, "messenger": true}
+	})
+	result(t, h.hello())
+
+	h.send(`{"id":"first","method":"searchPeople","params":{"network":"instagram","query":"sam lee"}}`)
+	select {
+	case <-ig.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the first search never began")
+	}
+	for i, name := range []string{"messenger", "instagram"} {
+		r := h.call(fmt.Sprintf("second-%d", i), "searchPeople", map[string]any{"network": name, "query": "sam lee"})
+		if k := kindOf(t, r); k != string(wire.SearchLimit) {
+			t.Errorf("a %s search while another ran gave %s, want searchLimit", name, k)
+		}
+		wantKeys(t, "the error", r["error"].(map[string]any), "kind")
+	}
+	if queries, _ := m.asked(); len(queries) != 0 {
+		t.Errorf("messenger was asked %q while instagram's search ran", queries)
+	}
+	// searchesLeft is a read, never held up by a running search.
+	result(t, h.call("left", "searchesLeft", map[string]any{"network": "messenger"}))
+
+	ig.mu.Lock()
+	ig.started = nil
+	ig.mu.Unlock()
+	close(ig.hold)
+	for {
+		if r := h.next(); r["id"] == "first" {
+			result(t, r)
+			break
+		}
+	}
+	result(t, h.call("third", "searchPeople", map[string]any{"network": "messenger", "query": "sam lee"}))
+	if queries, _ := m.asked(); len(queries) != 1 {
+		t.Errorf("messenger was asked %q once instagram's search ended, want one search", queries)
 	}
 }

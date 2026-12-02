@@ -531,14 +531,14 @@ func TestOnlySearchPeopleAsksSearchUsers(t *testing.T) {
 	}
 }
 
-// Ruling 7: a Meta pushback met while search was off wrote only the queue's
-// and new chats' holds; search turned on within the day asks nothing.
+// A Meta pushback met while search was off holds the network's searches
+// too (its queue's and new chats' holds besides); search turned on within
+// the day asks nothing.
 func TestAPushbackBeforeSearchWasOnHoldsSearch(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "connect")
 	h := openHarness(t, dir, nil, withNewChats, withQueue)
 	pushed := h.clock.Now()
 	h.g.HoldQueue(wire.RateLimited) // Messenger's pushback, or this network's
-	h.notHeld("ps.hold")
 	m := h.m
 	h.close()
 
@@ -590,5 +590,35 @@ func TestARedirectPushbackIsItsKind(t *testing.T) {
 				t.Errorf("the day line is not refused: %q", b)
 			}
 		})
+	}
+}
+
+// With no history queue and no new chats, a Meta pushback met while search
+// was off (a send's rate limit, say) still holds the network's searches a
+// day: search turned on within the day asks nothing.
+func TestAPushbackWithNothingElseOnHoldsSearch(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "connect")
+	h := openHarness(t, dir, nil) // no queue, no new chats, no search
+	pushed := h.clock.Now()
+	h.g.queuePushedBack(wire.RateLimited)
+	h.heldADay("ps.hold", wire.RateLimited, pushed)
+	m := h.m
+	h.close()
+
+	h2 := openHarness(t, dir, m, withPeopleSearch)
+	h2.login(validSession())
+	_ = h2.m.dispatch(&slidetypes.Connected{})
+	h2.m.search = searchAnswer(foundRow(1))
+	h2.clock.Advance(time.Hour)
+	n := h2.m.mark()
+	_, err := h2.search(searchQuery)
+	if wire.KindOf(err) != wire.SearchLimit {
+		t.Fatalf("a search within the day of a pushback gave %v, want searchLimit", err)
+	}
+	if until := wire.UntilOf(err); until == nil || time.UnixMilli(*until).Before(pushed.Add(24*time.Hour-time.Minute)) {
+		t.Errorf("held until %v, want the pushback's day", until)
+	}
+	if got := h2.m.namesSince(n); len(got) != 0 {
+		t.Errorf("asked %v within the day of a pushback", got)
 	}
 }

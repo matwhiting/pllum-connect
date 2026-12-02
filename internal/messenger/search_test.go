@@ -769,3 +769,30 @@ func TestASearchTaskIsWrittenOnce(t *testing.T) {
 		})
 	}
 }
+
+// With no history queue and no new chats, a Meta pushback met while search
+// was off (a send's rate limit, say) still holds the network's searches a
+// day: search turned on within the day asks nothing.
+func TestAMessengerPushbackWithNothingElseOnHoldsSearch(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "connect")
+	h := newHarnessOver(t, dir, newFakeMeta()) // no queue, no new chats, no search
+	pushed := h.f.clock.Now()
+	h.m.queuePushedBack(wire.RateLimited)
+	h.heldADay(t, "ps.hold", wire.RateLimited, pushed)
+	h.close()
+
+	h2 := newHarnessOver(t, dir, newFakeMeta(), withPeopleSearch)
+	h2.signIn(t)
+	answerSearch(h2.f, searchFound(1))
+	n := len(h2.f.requests())
+	_, err := h2.search(searchQuery)
+	if wire.KindOf(err) != wire.SearchLimit {
+		t.Fatalf("a search within the day of a pushback gave %v, want searchLimit", err)
+	}
+	if until := wire.UntilOf(err); until == nil || time.UnixMilli(*until).Before(pushed.Add(24*time.Hour-time.Minute)) {
+		t.Errorf("held until %v, want the pushback's day", until)
+	}
+	if got := h2.f.namesSince(n); len(got) != 0 {
+		t.Errorf("asked %v within the day of a pushback", got)
+	}
+}

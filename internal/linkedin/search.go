@@ -23,8 +23,8 @@ import (
 // click). Never during a pause (rateLimited, nothing asked or counted).
 // It is counted first (network.Searches: one at a time, SearchesPerHour an
 // hour, SearchesPerDay a local day, none while any of LinkedIn's day-long
-// holds is in force: its searches', its new chats' and groups', its
-// history queue's, network.NetworkHeld), then asked at once as a write is
+// holds is in force, whichever wrote it: its searches', its new chats' and
+// groups', its history queue's), then asked at once as a write is
 // (ask: no pace), with the pause and the holds read again right before it.
 // No picture, profile or contact info is fetched.
 //

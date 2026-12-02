@@ -207,7 +207,8 @@ func TestALinkedInPushbackBeforeSearchWasOnHoldsSearch(t *testing.T) {
 }
 
 // Any of LinkedIn's day-long holds (new chats', the queue's, searches')
-// holds its searches (network.NetworkHeld), whichever wrote it.
+// holds its searches (network.Searches reads all three), whichever wrote
+// it.
 func TestAnyLinkedInHoldHoldsSearch(t *testing.T) {
 	for _, key := range []string{"nc.hold", "hq.hold", "ps.hold"} {
 		r := searchRig(t, false, false)

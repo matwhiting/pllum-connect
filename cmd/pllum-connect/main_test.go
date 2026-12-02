@@ -239,8 +239,9 @@ func TestTheHistoryQueueIsOffWithoutTheFlag(t *testing.T) {
 	}
 }
 
-// With the queue or Meta's new chats, a Meta pushback on Instagram holds
-// Messenger's queue and new chats and the other way round.
+// Whatever the flags, a Meta pushback on Instagram holds Messenger's
+// queue, new chats and people searches and the other way round: a hold
+// written while a feature is off still holds it once it is turned on.
 func TestTheMetaQueuesHoldEachOther(t *testing.T) {
 	dir := t.TempDir()
 	var key [32]byte
@@ -250,31 +251,76 @@ func TestTheMetaQueuesHoldEachOther(t *testing.T) {
 	}
 	defer st.Close()
 	emit := network.Emit(func(map[string]any) {})
-	for _, tc := range []struct {
-		opts options
-		on   bool
-	}{
-		{options{}, false},
-		{options{newChats: map[string]bool{"linkedin": true}}, false},
-		{options{historyQueue: true}, true},
-		{options{newChats: map[string]bool{"instagram": true}}, true},
-		{options{newChats: map[string]bool{"messenger": true}}, true},
-		{options{peopleSearch: map[string]bool{"linkedin": true}}, false},
-		{options{peopleSearch: map[string]bool{"instagram": true}}, true},
-		{options{peopleSearch: map[string]bool{"messenger": true}}, true},
+	for _, opts := range []options{
+		{},
+		{newChats: map[string]bool{"linkedin": true}},
+		{historyQueue: true},
+		{newChats: map[string]bool{"instagram": true}},
+		{newChats: map[string]bool{"messenger": true}},
+		{peopleSearch: map[string]bool{"linkedin": true}},
+		{peopleSearch: map[string]bool{"instagram": true}},
+		{peopleSearch: map[string]bool{"messenger": true}},
 	} {
 		byName := map[string]network.Network{}
-		for _, n := range networks(st, dir, key, emit, tc.opts) {
+		for _, n := range networks(st, dir, key, emit, opts) {
 			byName[n.Name()] = n
 			defer n.Stop()
 		}
 		ig, m := byName["instagram"].(*instagram.Instagram), byName["messenger"].(*messenger.Messenger)
-		switch {
-		case tc.on && (ig.HeldWith() != network.QueueHolder(m) || m.HeldWith() != network.QueueHolder(ig)):
-			t.Errorf("%+v: Instagram holds %v and Messenger %v, want each other", tc.opts, ig.HeldWith(), m.HeldWith())
-		case !tc.on && (ig.HeldWith() != nil || m.HeldWith() != nil):
-			t.Errorf("%+v: a Meta network holds another's", tc.opts)
+		if ig.HeldWith() != network.QueueHolder(m) || m.HeldWith() != network.QueueHolder(ig) {
+			t.Errorf("%+v: Instagram holds %v and Messenger %v, want each other", opts, ig.HeldWith(), m.HeldWith())
 		}
+	}
+}
+
+// Started with no flag at all, a Meta pushback on either network holds the
+// other's people searches: started again within the day with
+// --people-search naming the other, it has none left until the hold ends.
+func TestAMetaPushbackWithNoFlagsHoldsTheOthersSearches(t *testing.T) {
+	for _, pushed := range []string{"instagram", "messenger"} {
+		t.Run(pushed, func(t *testing.T) {
+			dir := t.TempDir()
+			var key [32]byte
+			st, err := store.Open(dir, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			emit := network.Emit(func(map[string]any) {})
+			byName := map[string]network.Network{}
+			for _, n := range networks(st, dir, key, emit, options{}) {
+				byName[n.Name()] = n
+			}
+			ig, m := byName["instagram"].(*instagram.Instagram), byName["messenger"].(*messenger.Messenger)
+			other := "messenger"
+			// What a pushback on the network does to the other Meta network.
+			if pushed == "instagram" {
+				if ig.HeldWith() == nil {
+					t.Fatalf("Instagram holds no other network with no flags")
+				}
+				ig.HeldWith().HoldQueue(wire.RateLimited)
+			} else {
+				other = "instagram"
+				if m.HeldWith() == nil {
+					t.Fatalf("Messenger holds no other network with no flags")
+				}
+				m.HeldWith().HoldQueue(wire.RateLimited)
+			}
+			for _, n := range byName {
+				n.Stop()
+			}
+
+			for _, n := range networks(st, dir, key, emit, options{peopleSearch: map[string]bool{other: true}}) {
+				defer n.Stop()
+				if n.Name() != other {
+					continue
+				}
+				left := n.(network.PeopleSearcher).SearchesLeft()
+				if left.Hour != 0 || left.Day != 0 || left.Until.Before(time.Now().Add(23*time.Hour)) {
+					t.Errorf("%s's searches left after %s's pushback: %+v, want none for a day", other, pushed, left)
+				}
+			}
+		})
 	}
 }
 

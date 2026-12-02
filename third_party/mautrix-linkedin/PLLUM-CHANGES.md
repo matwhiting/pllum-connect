@@ -166,7 +166,12 @@ Every change, and nothing else:
   as the found person's username and detail. The entity keys are LinkedIn's
   dash profile's, as the library's own profile reads use
   (`publicIdentifier`), and were not checked against a recorded typeahead
-  answer; a key LinkedIn does not send leaves its field empty.
+  answer; a key LinkedIn does not send leaves its field empty. "Once" is the
+  library's and Pllum Connect's: Go's own HTTP/1 transport may still re-send
+  this GET a single time when a kept-alive connection it reused turns out to
+  be dead before any of LinkedIn's answer arrives, as a browser does on a
+  stale connection; it never does so for the POSTs that write (changes 2, 4
+  and 5) once any byte of one was written.
 - Test: `pkg/linkedingo/search_pllum_test.go` (fake round-trippers; no
   request leaves the machine): the query is exactly the web's; a 502, 503,
   504 or a network error is one request, and a 307 or 308 one request,

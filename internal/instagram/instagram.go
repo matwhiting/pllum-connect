@@ -159,9 +159,12 @@ type Instagram struct {
 	// moveOnto moves a new group's send onto the group Meta made
 	// (store.SetOutgoingChat; a test's failure, in tests).
 	moveOnto func(id, chat string, request []byte) error
-	// People search (search.go), with WithPeopleSearch only: nil without,
-	// and then none is asked.
-	searches *network.Searches
+	// People search (search.go). searches is always there, so a Meta
+	// pushback holds searches a day whether or not search is on (a later
+	// start with --people-search instagram finds the hold); peopleSearch
+	// (WithPeopleSearch) is whether one may be asked.
+	searches     *network.Searches
+	peopleSearch bool
 }
 
 var (
@@ -197,6 +200,7 @@ func New(st *store.Store, dir string, key [32]byte, emit network.Emit) *Instagra
 		Sleep: func(ctx context.Context, d time.Duration) error { return g.clock.Sleep(ctx, d) },
 	}
 	g.sess = &meta.Session{Page: meta.InstagramPage, Pace: g.pace, Values: g.values, KindOf: kindOf, Terminal: terminal}
+	g.searches = &network.Searches{Values: g.values, Clock: networkClock{g}, Dir: dir, Name: Name}
 	g.outbox = network.Outbox{Begin: g.beginSends, End: g.work.Done, Deliver: func(_ context.Context, id string) { g.deliver(id) },
 		Stopped: func(id string) { g.fail(id, wire.Refused) }, Busy: func(d int) { g.busy.Add(int32(d)) }}
 	return g

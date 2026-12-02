@@ -294,7 +294,7 @@ func New(st *store.Store, dir string, key [32]byte, emit network.Emit, opts Opti
 	// Any pause status, live work's included, holds the queue, the new
 	// chats and the people searches a day: a pause ends the run, so the
 	// queue would not see it otherwise, and a pause alone is not one of
-	// the holds a search reads (network.NetworkHeld).
+	// the holds a search reads (network.Searches).
 	l.pause.pushedBack = func() { l.queuePushedBack(wire.RateLimited) }
 	return l
 }

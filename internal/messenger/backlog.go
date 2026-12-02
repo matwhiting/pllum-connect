@@ -107,14 +107,12 @@ func (m *Messenger) HoldQueue(kind wire.Kind) {
 	if m.newChats != nil {
 		m.newChats.Hold(kind)
 	}
-	if m.searches != nil {
-		m.searches.Hold(kind)
-	}
+	m.searches.Hold(kind) // whether or not search is on
 }
 
 // HoldWith makes every Meta pushback on this network hold peer's history
 // queue, new chats and people searches too (Instagram's). Call it before
-// Start.
+// Start; main always does.
 func (m *Messenger) HoldWith(peer network.QueueHolder) *Messenger {
 	m.metaPeer = peer
 	return m

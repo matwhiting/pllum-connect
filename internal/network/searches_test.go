@@ -392,9 +392,6 @@ func TestAnyNetworkHoldHoldsSearches(t *testing.T) {
 		if v := s.Values.Get(searchHourKey); v != "" {
 			t.Errorf("%s: a held Take counted %q", key, v)
 		}
-		if until, held, err := NetworkHeld(s.Values, clock.Now()); err != nil || !held || !until.Equal(start.Add(20*time.Hour)) {
-			t.Errorf("%s: NetworkHeld = %v, %v, %v", key, until, held, err)
-		}
 		clock.Advance(20 * time.Hour)
 		if s.Held() {
 			t.Errorf("%s: still Held once it ended", key)
@@ -456,6 +453,31 @@ func TestCleanQueryRefusesANumberInsideWords(t *testing.T) {
 	} {
 		if got, ok := CleanQuery(in); !ok || got != in {
 			t.Errorf("CleanQuery(%q) = %q, %v; want it kept", in, got, ok)
+		}
+	}
+}
+
+// Invisible format characters (zero-width spaces, direction marks, a soft
+// hyphen, a byte-order mark) are dropped before anything else, so the
+// network is sent what its own web app would send; the zero-width joiner
+// and non-joiner, which spell words and emoji in some scripts, stay. A
+// query that is too short once they are dropped is refused.
+func TestCleanQueryDropsFormatCharacters(t *testing.T) {
+	for in, want := range map[string]string{
+		"sam\u200blee":              "samlee",
+		"\u2066sam lee\u2069":       "sam lee",
+		"\u200esam\u00ad lee\ufeff": "sam lee",
+		"sam \u200b lee":            "sam lee",
+		"ab\u200ccd":                "ab\u200ccd",
+		"ab\u200dcd":                "ab\u200dcd",
+	} {
+		if got, ok := CleanQuery(in); !ok || got != want {
+			t.Errorf("CleanQuery(%q) = %q, %v; want %q", in, got, ok, want)
+		}
+	}
+	for _, in := range []string{"s\u200b", "\u200b\u200b", "021\u200b555\u200b0199", "sam\u200b@x.example"} {
+		if got, ok := CleanQuery(in); ok {
+			t.Errorf("CleanQuery(%q) = %q, want refused", in, got)
 		}
 	}
 }

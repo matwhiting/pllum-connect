@@ -244,13 +244,11 @@ func networks(st *store.Store, dir string, key [32]byte, emit network.Emit, opts
 	if opts.peopleSearch[messenger.Name] {
 		m.WithPeopleSearch()
 	}
-	if opts.historyQueue || opts.newChats[instagram.Name] || opts.newChats[messenger.Name] ||
-		opts.peopleSearch[instagram.Name] || opts.peopleSearch[messenger.Name] {
-		// Both are Meta's: a pushback on either holds both queues and both
-		// networks' new chats and people searches.
-		ig.HoldWith(m)
-		m.HoldWith(ig)
-	}
+	// Both are Meta's: a pushback on either holds both queues and both
+	// networks' new chats and people searches, whatever the flags, so a
+	// hold met while a feature is off still holds it once it is on.
+	ig.HoldWith(m)
+	m.HoldWith(ig)
 	wa := whatsapp.New(st, dir, key, emit.For(whatsapp.Name)).WithMedia(media)
 	if opts.newGroups[whatsapp.Name] {
 		wa.WithNewGroups()

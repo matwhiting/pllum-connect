@@ -209,8 +209,8 @@ func (s *Searches) read(now time.Time) (searchState, error) {
 		}
 	}
 
-	// The network's other day-long holds (Ruling 7): its queue's and its
-	// new chats' and groups', written whether or not search was on.
+	// The network's other day-long holds: its queue's and its new chats'
+	// and groups', whichever wrote them and whether or not search was on.
 	other, err := heldUntil(s.Values, now, holdKey, newChatHoldKey)
 	if err != nil {
 		return st, err
@@ -297,13 +297,14 @@ const (
 )
 
 // CleanQuery is the query a people search sends, or false when none may
-// be sent for it: the text trimmed, each run of spaces inside it one space,
-// 2 to 64 code points, with no control character (a tab or a newline
-// included) and valid UTF-8. Anything holding a phone number (a run of
-// characters with no letter in it that holds 6 or more digits, whatever
-// separates them) or an email address (a word with something before an
-// "@" and a "." after it) is refused, as it would hand the network a
-// number or an address; a "@username" is fine.
+// be sent for it: valid UTF-8 with no control character (a tab or a
+// newline included), its invisible format characters dropped (keptFormat
+// aside), trimmed, each run of spaces inside it one space, 2 to 64 code
+// points. Anything holding a phone number (a run of characters with no
+// letter in it that holds 6 or more digits, whatever separates them) or an
+// email address (a word with something before an "@" and a "." after it)
+// is refused, as it would hand the network a number or an address; a
+// "@username" is fine.
 func CleanQuery(q string) (string, bool) {
 	if !utf8.ValidString(q) {
 		return "", false
@@ -313,6 +314,12 @@ func CleanQuery(q string) (string, bool) {
 			return "", false
 		}
 	}
+	q = strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) && !keptFormat[r] {
+			return -1
+		}
+		return r
+	}, q)
 	clean := strings.Join(strings.Fields(q), " ")
 	if n := utf8.RuneCountInString(clean); n < MinQueryLength || n > MaxQueryLength {
 		return "", false
@@ -322,6 +329,12 @@ func CleanQuery(q string) (string, bool) {
 	}
 	return clean, true
 }
+
+// keptFormat are the format characters a query keeps: the zero-width
+// non-joiner and joiner, which spell words in some scripts (and emoji).
+// Every other one (a zero-width space, a direction mark, a soft hyphen, a
+// byte-order mark) is invisible, never typed on purpose, and dropped.
+var keptFormat = map[rune]bool{0x200C: true, 0x200D: true}
 
 // looksLikePhone reports whether q holds a phone number anywhere, however
 // it is written: a run of characters with no letter in it (digits, spaces,
@@ -400,23 +413,36 @@ func (s *Searches) Noted(o SearchOutcome) {
 	diag.For(s.Dir, s.Name).Line(now, fmt.Sprintf(diag.SearchLine, n[0], n[1], n[2]))
 }
 
-// networkHoldKeys are every day-long hold a network keeps: its history
-// queue's, its new chats' and groups', and its people searches'.
-var networkHoldKeys = []string{holdKey, newChatHoldKey, searchHoldKey}
+// A network keeps three day-long holds: its history queue's (hq.hold), its
+// new chats' and groups' (nc.hold) and its people searches' (ps.hold).
+// Instagram, Messenger and LinkedIn write ps.hold on every pushback, search
+// on or not; hq.hold and nc.hold are written only while the queue or new
+// chats are on. Each feature reads the others' as well as its own, so a
+// pushback met while it was off still holds it:
+//
+//   - people searches (Searches.read) wait out all three;
+//   - new chats and groups (NewChats.held) wait out their own, the queue's,
+//     and the searches' unless that was only a search refusal
+//     (pushbackHeldUntil): a plain refusal holds searches alone.
+//
+// Nobody rewrites another feature's hold: one that can't be read holds a
+// day from each read, and its owner repairs it.
 
-// NetworkHeld reports whether any of the network's day-long holds is in
-// force at now (its history queue's, its new chats' and groups', its
-// searches'), whichever feature wrote it and whether or not that feature is
-// on now, and the latest of their ends. A hold that can't be read holds
-// SearchHoldFor from now (and is left for its owner to repair); a store
-// that can't be read is an error. Every network's people search asks
-// nothing while it holds (Searches reads it).
-func NetworkHeld(v *Values, now time.Time) (until time.Time, held bool, err error) {
-	ms, err := heldUntil(v, now, networkHoldKeys...)
-	if err != nil || ms == 0 {
-		return time.Time{}, false, err
+// pushbackHeldUntil is the latest end (Unix ms) of the network's holds
+// besides new chats' own that are in force at now and hold new chats: its
+// history queue's, and its searches' unless kept with the kind refused (a
+// plain search refusal), or 0 for none. One that can't be read holds
+// SearchHoldFor from now; a store that can't be read is an error.
+func pushbackHeldUntil(v *Values, now time.Time) (int64, error) {
+	keys := []string{holdKey}
+	ps, err := v.Lookup(searchHoldKey)
+	if err != nil {
+		return 0, err
 	}
-	return time.UnixMilli(ms), true, nil
+	if _, kind, _ := strings.Cut(ps, "\n"); kind != string(wire.Refused) {
+		keys = append(keys, searchHoldKey)
+	}
+	return heldUntil(v, now, keys...)
 }
 
 // heldUntil is the latest end (Unix ms) of the holds kept under keys that

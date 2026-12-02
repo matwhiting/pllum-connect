@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strconv"
@@ -637,6 +638,59 @@ func TestAFailedNewChatsThreadIsNeverStored(t *testing.T) {
 			h.f.last().dispatch(tbl)
 			if _, ok := h.line(t, frankChat, "mid.$invented-f1"); !ok {
 				t.Errorf("a thread with a line in it was not stored")
+			}
+		})
+	}
+}
+
+// New chats refuse under any of Messenger's pushback holds, whichever
+// feature wrote it and whether or not new chats were on then: a Meta
+// pushback met with nothing else on (which holds searches), the history
+// queue's hold. A plain search refusal holds searches alone.
+func TestMessengerNewChatsHoldUnderAnyPushbackHold(t *testing.T) {
+	plant := func(key string, kind wire.Kind) func(h *harness) {
+		return func(h *harness) {
+			until := h.f.clock.Now().Add(20 * time.Hour).UnixMilli()
+			if err := h.st.PutNetworkValue(Name, key, strconv.FormatInt(until, 10)+"\n"+string(kind)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		hold func(h *harness) // with new chats off
+		held bool
+	}{
+		{"a pushback with nothing on", func(h *harness) { h.m.queuePushedBack(wire.RateLimited) }, true},
+		{"the queue's hold", plant("hq.hold", wire.Checkpoint), true},
+		{"a search pushback's hold", plant("ps.hold", wire.RateLimited), true},
+		{"a search refusal's hold", plant("ps.hold", wire.Refused), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "connect")
+			h := newHarnessOver(t, dir, newFakeMeta()) // new chats off
+			tc.hold(h)
+			h.close()
+
+			f := newFakeMeta()
+			withMembers(f, frankFBID)
+			h2 := newHarnessOver(t, dir, f, withNewChats)
+			h2.signIn(t)
+			if !tc.held {
+				if left := h2.left(); left != network.MessengerNewChatsPerDay {
+					t.Errorf("%d new chats left, want them untouched", left)
+				}
+				return
+			}
+			if left := h2.left(); left != 0 {
+				t.Errorf("%d new chats left during the hold, want none", left)
+			}
+			n := len(h2.f.requests())
+			if _, _, err := h2.sendTo(t, frankFBID, canary+" hello", "key-1"); wire.KindOf(err) != wire.NewChatHold {
+				t.Errorf("a new chat during the hold gave %v, want newChatHold", err)
+			}
+			if got := h2.f.namesSince(n); len(got) != 0 {
+				t.Errorf("asked %v during the hold", got)
 			}
 		})
 	}

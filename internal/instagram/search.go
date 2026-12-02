@@ -18,8 +18,8 @@ import (
 // picker sends as he types a name, sent once (NoRetry, writes.go) and only
 // when Pllum asks (his click). It is counted first (network.Searches: one
 // at a time, SearchesPerHour an hour, SearchesPerDay a local day, none
-// while any of Instagram's day-long holds is in force: its searches', its
-// new chats' and groups', its history queue's, network.NetworkHeld), then
+// while any of Instagram's day-long holds is in force, whichever wrote it:
+// its searches', its new chats' and groups', its history queue's), then
 // asked through the pace, with the holds read again once its turn has
 // come. The library's one exception stays, as for every
 // GraphQL request here: Meta's "please reload the page" answer (1357004)
@@ -46,14 +46,14 @@ var errOffline = &wire.Error{Kind: wire.Offline}
 // WithPeopleSearch lets the network search people (--people-search
 // instagram). Call it before Start.
 func (g *Instagram) WithPeopleSearch() *Instagram {
-	g.searches = &network.Searches{Values: g.values, Clock: networkClock{g}, Dir: g.dir, Name: Name}
+	g.peopleSearch = true
 	return g
 }
 
 // SearchesLeft is how many searches may still go (network.Searches.Left);
 // it reads the store only. Without the flag none may.
 func (g *Instagram) SearchesLeft() network.SearchesLeft {
-	if g.searches == nil {
+	if !g.peopleSearch {
 		return network.SearchesLeft{}
 	}
 	return g.searches.Left()
@@ -64,7 +64,7 @@ func (g *Instagram) SearchesLeft() network.SearchesLeft {
 // order: at most network.MaxSearchResults, him and a row without an ID left
 // out (see the top of this file).
 func (g *Instagram) SearchPeople(ctx context.Context, query string) ([]network.FoundPerson, error) {
-	if g.searches == nil {
+	if !g.peopleSearch {
 		return nil, errUnsupported
 	}
 	g.mu.Lock()
@@ -91,7 +91,9 @@ func (g *Instagram) SearchPeople(ctx context.Context, query string) ([]network.F
 	}
 	wctx, cancel := g.writeCtx()
 	defer cancel()
-	stop := context.AfterFunc(ctx, cancel) // Pllum gave up waiting
+	// ctx is the server's: it ends only at shutdown (a request has no
+	// cancel of its own), which ends the search too.
+	stop := context.AfterFunc(ctx, cancel)
 	defer stop()
 
 	var resp *slidetypes.SearchResponse

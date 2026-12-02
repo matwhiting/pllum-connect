@@ -31,11 +31,14 @@ import (
 // error counts only when it is Meta pushing back. A primary that has failed
 // before the secondary's 10 ms are up asks no secondary. The task gate
 // admits the two only under a search's context mark, only as built here.
+// The answer waits for the secondary to settle too (at most writeWait, if
+// Meta is slow with it), so a slow secondary slows his result; it holds up
+// no send, as the pace spaces requests and locks nothing.
 //
 // It is counted first (network.Searches: one at a time, SearchesPerHour an
 // hour, SearchesPerDay a local day, none while any of Messenger's day-long
-// holds is in force: its searches', its new chats', its history queue's,
-// network.NetworkHeld), then asked through the pace, with the holds read
+// holds is in force, whichever wrote it: its searches', its new chats',
+// its history queue's), then asked through the pace, with the holds read
 // again once its turn has come. It needs the main socket connected (the
 // encrypted one need not be).
 //
@@ -115,14 +118,14 @@ func inSearch(ctx context.Context) bool {
 // WithPeopleSearch lets the network search people (--people-search
 // messenger). Call it before Start.
 func (m *Messenger) WithPeopleSearch() *Messenger {
-	m.searches = &network.Searches{Values: m.values, Clock: networkClock{m}, Dir: m.dir, Name: Name}
+	m.peopleSearch = true
 	return m
 }
 
 // SearchesLeft is how many searches may still go (network.Searches.Left);
 // it reads the store only. Without the flag none may.
 func (m *Messenger) SearchesLeft() network.SearchesLeft {
-	if m.searches == nil {
+	if !m.peopleSearch {
 		return network.SearchesLeft{}
 	}
 	return m.searches.Left()
@@ -144,7 +147,7 @@ func (m *Messenger) mainUp() (up, offline bool) {
 // network.CleanQuery's) once, and answers the people it found, in its
 // order (see the top of this file).
 func (m *Messenger) SearchPeople(ctx context.Context, query string) ([]network.FoundPerson, error) {
-	if m.searches == nil {
+	if !m.peopleSearch {
 		return nil, errUnsupported
 	}
 	if up, offline := m.mainUp(); !up {
@@ -168,7 +171,9 @@ func (m *Messenger) SearchPeople(ctx context.Context, query string) ([]network.F
 	primary, secondary := searchTasks(query)
 	wctx, cancel := m.writeCtx()
 	defer cancel()
-	stop := context.AfterFunc(ctx, cancel) // Pllum gave up waiting
+	// ctx is the server's: it ends only at shutdown (a request has no
+	// cancel of its own), which ends the search too.
+	stop := context.AfterFunc(ctx, cancel)
 	defer stop()
 	sctx := withSearch(wctx)
 	if !allowedWrite(sctx, primary) || !allowedWrite(sctx, secondary) {

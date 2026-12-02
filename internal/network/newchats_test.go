@@ -2,6 +2,7 @@ package network
 
 import (
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -113,5 +114,78 @@ func TestNewChatsGiveBackOnlyTodaysCount(t *testing.T) {
 	n.Give()
 	if n.Left() != 2 {
 		t.Errorf("Left = %d the next day after a Give, want 2", n.Left())
+	}
+}
+
+// New chats and new groups refuse under any of the network's pushback
+// holds, whichever feature wrote it and whether or not new chats were on
+// then: the history queue's, and the people searches' when a pushback (not
+// a plain search refusal, which holds searches alone) wrote it.
+func TestNewChatsHoldUnderAnyPushbackHold(t *testing.T) {
+	start := time.Date(2026, 6, 10, 9, 0, 0, 0, time.Local)
+	until := start.Add(20 * time.Hour)
+	for _, tc := range []struct {
+		key  string
+		kind wire.Kind
+		held bool
+	}{
+		{holdKey, wire.RateLimited, true},
+		{holdKey, wire.Internal, true},
+		{searchHoldKey, wire.RateLimited, true},
+		{searchHoldKey, wire.Checkpoint, true},
+		{searchHoldKey, wire.Internal, true},
+		{searchHoldKey, wire.Refused, false},
+	} {
+		st := openNewChatsStore(t)
+		clock := testkit.NewClock(start)
+		n := newChatsOn(t, st, clock, 10)
+		n.GroupsPerDay = 3
+		if err := n.Values.Put(tc.key, strconv.FormatInt(until.UnixMilli(), 10)+"\n"+string(tc.kind)); err != nil {
+			t.Fatal(err)
+		}
+		name := tc.key + " " + string(tc.kind)
+		if !tc.held {
+			if n.Held() || n.Left() != 10 || n.GroupsLeft() != 3 {
+				t.Errorf("%s: held %v, %d left, %d groups left; want new chats untouched", name, n.Held(), n.Left(), n.GroupsLeft())
+			}
+			if err := n.Take(); err != nil {
+				t.Errorf("%s: Take = %v, want it to pass", name, err)
+			}
+			if err := n.TakeGroup(); err != nil {
+				t.Errorf("%s: TakeGroup = %v, want it to pass", name, err)
+			}
+			continue
+		}
+		if !n.Held() || n.Left() != 0 || n.GroupsLeft() != 0 {
+			t.Errorf("%s: held %v, %d left, %d groups left; want held, none left", name, n.Held(), n.Left(), n.GroupsLeft())
+		}
+		if err := n.Take(); wire.KindOf(err) != wire.NewChatHold {
+			t.Errorf("%s: Take = %v, want newChatHold", name, err)
+		}
+		if err := n.TakeGroup(); wire.KindOf(err) != wire.NewChatHold {
+			t.Errorf("%s: TakeGroup = %v, want newChatHold", name, err)
+		}
+		for _, key := range []string{newChatDayKey, newGroupDayKey} {
+			if v := n.Values.Get(key); v != "" {
+				t.Errorf("%s: a held Take counted %s %q", name, key, v)
+			}
+		}
+		// Neither feature's hold is rewritten (each repairs its own).
+		if v := n.Values.Get(newChatHoldKey); v != "" {
+			t.Errorf("%s: new chats' own hold was written: %q", name, v)
+		}
+		clock.Advance(20 * time.Hour)
+		if err := n.Take(); err != nil {
+			t.Errorf("%s: once the hold ended Take = %v", name, err)
+		}
+	}
+	// One that can't be read holds.
+	for _, key := range []string{holdKey, searchHoldKey} {
+		st := openNewChatsStore(t)
+		n := newChatsOn(t, st, testkit.NewClock(start), 10)
+		_ = n.Values.Put(key, "garbled")
+		if err := n.Take(); wire.KindOf(err) != wire.NewChatHold {
+			t.Errorf("an unreadable %s: Take = %v, want newChatHold", key, err)
+		}
 	}
 }

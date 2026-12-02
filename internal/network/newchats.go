@@ -98,8 +98,10 @@ const (
 // NewChats gates a network's new chats and new groups: at most PerDay new
 // chats and GroupsPerDay new groups a local day, each group also one of the
 // day's new chats, and none of either for a day after a refusal or a
-// pushback (Hold). All are kept in the network's values, so a restart keeps
-// them. Its methods are safe from any goroutine.
+// pushback (Hold), nor while the network's history queue or people searches
+// are held by a pushback, whether or not new chats were on when it came
+// (pushbackHeldUntil). All are kept in the network's values, so a restart
+// keeps them. Its methods are safe from any goroutine.
 type NewChats struct {
 	Values       *Values
 	Clock        Clock
@@ -264,22 +266,27 @@ func (n *NewChats) GroupsLeft() int {
 	return max(n.GroupsPerDay-count, 0)
 }
 
-// held reports whether a kept hold is in force. One that can't be read
-// holds (fail closed).
+// held reports whether new chats are held at now: by their own hold, or
+// by any other of the network's holds a pushback writes (pushbackHeldUntil),
+// whichever feature wrote it and whether or not new chats were on then.
+// One that can't be read holds (fail closed).
 func (n *NewChats) held(now time.Time) (bool, error) {
 	v, err := n.Values.Lookup(newChatHoldKey)
 	if err != nil {
 		return true, err
 	}
-	if v == "" {
-		return false, nil
+	if v != "" {
+		ms, _, _ := strings.Cut(v, "\n")
+		until, err := strconv.ParseInt(ms, 10, 64)
+		if err != nil || now.UnixMilli() < until {
+			return true, nil
+		}
 	}
-	ms, _, _ := strings.Cut(v, "\n")
-	until, err := strconv.ParseInt(ms, 10, 64)
+	other, err := pushbackHeldUntil(n.Values, now)
 	if err != nil {
-		return true, nil
+		return true, err
 	}
-	return now.UnixMilli() < until, nil
+	return other > 0, nil
 }
 
 // count is today's local date and the count kept under key for it (new

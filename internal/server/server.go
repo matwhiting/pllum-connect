@@ -15,6 +15,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/matwhiting/pllum-connect/internal/diag"
@@ -107,6 +108,10 @@ type server struct {
 	networks map[string]network.Network
 	order    []network.Network
 	inFlight sync.WaitGroup
+
+	// searching is set while a people search runs on any network: one at
+	// a time across them all (searchPeople).
+	searching atomic.Bool
 
 	// FetchOlder calls: when each chat was last asked, and which are running.
 	olderMu sync.Mutex

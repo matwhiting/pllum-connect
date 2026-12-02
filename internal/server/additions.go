@@ -13,7 +13,13 @@ import (
 // (PROTOCOL.md). A network opts into the optional interfaces of package
 // network; one without answers `unsupported`.
 
-var unsupported = &wire.Error{Kind: wire.Unsupported}
+var (
+	unsupported = &wire.Error{Kind: wire.Unsupported}
+	// searchBusy answers a people search while another runs, on any
+	// network: searchLimit with no untilMs, as a network's own one at a
+	// time does.
+	searchBusy = &wire.Error{Kind: wire.SearchLimit}
+)
 
 // ownMethod is the handler for a method that needs the server's store or
 // clock as well as the network.
@@ -358,8 +364,11 @@ func (s *server) searcher(n network.Network) (network.PeopleSearcher, error) {
 // searchPeople asks the network one people search, as its own web app's
 // new-message typeahead does, and answers what it returned (at most
 // network.MaxSearchResults) and the searches left. A query CleanQuery
-// refuses is badRequest before anything else. The query and the people go
-// no further than this answer: nothing is kept or logged.
+// refuses is badRequest before anything else. One search runs at a time
+// across every network (each network also keeps its own one at a time):
+// another while one runs is searchLimit, with no untilMs, and asks its
+// network nothing. The query and the people go no further than this
+// answer: nothing is kept or logged.
 func (s *server) searchPeople(ctx context.Context, n network.Network, params json.RawMessage) (any, error) {
 	var p struct {
 		Query *string `json:"query"`
@@ -378,6 +387,10 @@ func (s *server) searchPeople(ctx context.Context, n network.Network, params jso
 	if err != nil {
 		return nil, err
 	}
+	if !s.searching.CompareAndSwap(false, true) {
+		return nil, searchBusy
+	}
+	defer s.searching.Store(false)
 	found, err := ps.SearchPeople(ctx, query)
 	if err != nil {
 		return nil, err
