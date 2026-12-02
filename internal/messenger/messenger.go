@@ -227,6 +227,9 @@ type Messenger struct {
 	// repeat check to the kept send.
 	newChats *network.NewChats
 	ncmu     sync.Mutex
+	// newGroups (newgroup.go, WithNewGroups after WithNewChats) is whether
+	// new groups may be started: none without.
+	newGroups bool
 
 	// People search (search.go). searches is always there, so a Meta
 	// pushback holds searches a day whether or not search is on (a later

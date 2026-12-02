@@ -701,72 +701,80 @@ func TestOnlySearchPeopleBuildsASearchTask(t *testing.T) {
 // request arrives, and the socket dials nothing again.
 func TestASearchTaskIsWrittenOnce(t *testing.T) {
 	marker := []byte("invented-search-marker")
+	payload := append([]byte(`{"label":"30","payload":"`), append(marker, `"}`...)...)
 	for _, answer := range []string{"dropped", "closed", "silent"} {
-		t.Run(answer, func(t *testing.T) {
-			var asked, dials atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				dials.Add(1)
-				c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
-				if err != nil {
-					return
-				}
-				defer c.CloseNow()
-				for {
-					typ, data, err := c.Read(context.Background())
-					if err != nil {
-						return
-					}
-					if typ != websocket.MessageBinary || !bytes.Contains(data, marker) {
-						continue
-					}
-					asked.Add(1)
-					switch answer {
-					case "dropped":
-						return
-					case "closed":
-						_ = c.Close(dgw.CloseStatusDGWServerError, "")
-						return
-					}
-				}
-			}))
-			defer srv.Close()
+		t.Run(answer, func(t *testing.T) { writtenOnce(t, answer, payload, marker) })
+	}
+}
 
-			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-			defer cancel()
-			up := make(chan struct{})
-			s := dgw.NewSocket(dgw.SocketOptions{
-				GetCookies: func() string { return "" },
-				OnConnect:  func(context.Context, func(error)) error { close(up); return nil },
-				WSURL:      "ws" + strings.TrimPrefix(srv.URL, "http"),
-				Log:        zerolog.Nop(),
-				Facebook:   true,
-				UserID:     "2000001",
-			})
-			done := make(chan error, 1)
-			go func() { done <- s.Connect(ctx) }()
-			select {
-			case <-up:
-			case err := <-done:
-				t.Fatalf("the socket did not connect: %v", err)
+// writtenOnce sends payload as a one-off stream, the way ExecuteTasks
+// does, over a local socket that answers it as answer says ("dropped": the
+// connection dropped on it; "closed": closed with an error; "silent": no
+// answer), and checks the request failed unclear, arrived once (the
+// frames holding marker), and that the socket dialled nothing again.
+func writtenOnce(t *testing.T, answer string, payload, marker []byte) {
+	t.Helper()
+	var asked, dials atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dials.Add(1)
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		for {
+			typ, data, err := c.Read(context.Background())
+			if err != nil {
+				return
 			}
-			defer s.Disconnect()
+			if typ != websocket.MessageBinary || !bytes.Contains(data, marker) {
+				continue
+			}
+			asked.Add(1)
+			switch answer {
+			case "dropped":
+				return
+			case "closed":
+				_ = c.Close(dgw.CloseStatusDGWServerError, "")
+				return
+			}
+		}
+	}))
+	defer srv.Close()
 
-			sctx, scancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-			defer scancel()
-			payload := append([]byte(`{"label":"30","payload":"`), append(marker, `"}`...)...)
-			if _, err := s.DoOneOffStream(sctx, payload, false); err == nil {
-				t.Errorf("the request was answered")
-			} else if !unsure(err) {
-				t.Errorf("the request's error %v is not unclear", err)
-			}
-			time.Sleep(500 * time.Millisecond)
-			if n := asked.Load(); n != 1 {
-				t.Errorf("the request was written %d times, want once", n)
-			}
-			if n := dials.Load(); n != 1 {
-				t.Errorf("the socket dialled %d times, want once", n)
-			}
-		})
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	up := make(chan struct{})
+	s := dgw.NewSocket(dgw.SocketOptions{
+		GetCookies: func() string { return "" },
+		OnConnect:  func(context.Context, func(error)) error { close(up); return nil },
+		WSURL:      "ws" + strings.TrimPrefix(srv.URL, "http"),
+		Log:        zerolog.Nop(),
+		Facebook:   true,
+		UserID:     "2000001",
+	})
+	done := make(chan error, 1)
+	go func() { done <- s.Connect(ctx) }()
+	select {
+	case <-up:
+	case err := <-done:
+		t.Fatalf("the socket did not connect: %v", err)
+	}
+	defer s.Disconnect()
+
+	sctx, scancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer scancel()
+	if _, err := s.DoOneOffStream(sctx, payload, false); err == nil {
+		t.Errorf("the request was answered")
+	} else if !unsure(err) {
+		t.Errorf("the request's error %v is not unclear", err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if n := asked.Load(); n != 1 {
+		t.Errorf("the request was written %d times, want once", n)
+	}
+	if n := dials.Load(); n != 1 {
+		t.Errorf("the socket dialled %d times, want once", n)
 	}
 }
 

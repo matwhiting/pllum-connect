@@ -181,19 +181,10 @@ func parseNetworks(list string, allowed map[string]bool) (map[string]bool, bool)
 // WhatsApp needs the same name in --new-chats (its one-to-ones first).
 var newGroupNetworks = map[string]bool{whatsapp.Name: true, instagram.Name: true, messenger.Name: true, linkedin.Name: true}
 
-// noNewGroups are the networks --new-groups may name that never start a
-// group in this build. Messenger's would not be end-to-end encrypted (the
-// library makes only an unencrypted Messenger group, and every new Messenger
-// chat is encrypted from its first message), so the name is accepted, and
-// checked like the others, but turns nothing on: Pllum naming it never stops
-// the helper, and a Messenger group stays unsupported. Finding his existing
-// Messenger groups needs no flag and is unaffected.
-var noNewGroups = map[string]bool{messenger.Name: true}
-
 // parseNewGroups reads --new-groups, a comma list of newGroupNetworks
 // (spaces around a name allowed); ok is false for any other name, an empty
 // one in a list, or a network other than WhatsApp that newChats does not
-// name. The answer leaves out noNewGroups.
+// name.
 func parseNewGroups(list string, newChats map[string]bool) (map[string]bool, bool) {
 	out := map[string]bool{}
 	if list == "" {
@@ -204,9 +195,7 @@ func parseNewGroups(list string, newChats map[string]bool) (map[string]bool, boo
 		if !newGroupNetworks[name] || (name != whatsapp.Name && !newChats[name]) {
 			return nil, false
 		}
-		if !noNewGroups[name] {
-			out[name] = true
-		}
+		out[name] = true
 	}
 	return out, true
 }
@@ -237,6 +226,9 @@ func networks(st *store.Store, dir string, key [32]byte, emit network.Emit, opts
 	}
 	if opts.newChats[messenger.Name] {
 		m.WithNewChats()
+		if opts.newGroups[messenger.Name] {
+			m.WithNewGroups() // its groups need its new chats; not end-to-end encrypted
+		}
 	}
 	if opts.peopleSearch[instagram.Name] {
 		ig.WithPeopleSearch()

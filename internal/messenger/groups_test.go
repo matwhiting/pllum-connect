@@ -16,7 +16,8 @@ const ginaFBID int64 = 2000088
 
 // Ruling 6: Messenger finds the group he already has with exactly these
 // people, by their FBIDs, from the store alone and with no flag, so a send
-// into it (by its chat ID) reuses it. It starts no group (Ruling 2).
+// into it (by its chat ID) reuses it. Without --new-groups messenger it
+// starts no group (newgroup_test.go).
 func TestMessengerGroupWithFindsHisGroupAndAsksNothing(t *testing.T) {
 	f := newFakeMeta()
 	withMembers(f, frankFBID, ginaFBID)
@@ -54,9 +55,16 @@ func TestMessengerGroupWithFindsHisGroupAndAsksNothing(t *testing.T) {
 	if got := h.f.namesSince(n); len(got) != 0 {
 		t.Errorf("groupWith asked %v", got)
 	}
-	var n2 network.Network = h.m
-	if _, ok := n2.(network.NewGroupSender); ok {
-		t.Errorf("Messenger can start a group: its new groups are not made this phase")
+	// Without the flags a send to several people is unsupported, asking
+	// nothing, even to the people of his group.
+	for _, members := range [][]network.Recipient{people(frankFBID, ginaFBID), people(frankFBID, aliceFBID)} {
+		o := network.Outgoing{Group: &network.NewGroup{Members: members}, Text: canary + " hello", ClientID: "key-1"}
+		if _, _, err := h.m.SendToGroup(context.Background(), o); wire.KindOf(err) != wire.Unsupported {
+			t.Errorf("a send to %v without the flags gave %v, want unsupported", members, err)
+		}
+	}
+	if got := h.f.namesSince(n); len(got) != 0 {
+		t.Errorf("a send without the flags asked %v", got)
 	}
 }
 

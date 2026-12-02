@@ -437,8 +437,8 @@ func TestNewGroupsFlagIsOffByDefault(t *testing.T) {
 	all := map[string]bool{"instagram": true, "messenger": true, "linkedin": true}
 	tried := groupsAnswer(t, networks(st, dir, key, network.Emit(func(map[string]any) {}), options{historyQueue: true, newChats: all}),
 		func(name string) wire.Kind { return wire.Unsupported })
-	if !tried["whatsapp"] || !tried["instagram"] || !tried["linkedin"] {
-		t.Errorf("WhatsApp, Instagram and LinkedIn were not all asked: %v", tried)
+	if !tried["whatsapp"] || !tried["instagram"] || !tried["messenger"] || !tried["linkedin"] {
+		t.Errorf("every network was not asked: %v", tried)
 	}
 	if groups, ok := parseNewGroups("", all); !ok || len(groups) != 0 {
 		t.Errorf("no --new-groups named %v, %v; want none", groups, ok)
@@ -516,17 +516,15 @@ func TestUnknownNewGroupsNetworkStopsTheStart(t *testing.T) {
 	}
 }
 
-// Messenger's new groups are not made this phase (a new Messenger group
-// would not be end-to-end encrypted): --new-groups messenger is accepted, so
-// Pllum naming it never stops the helper, and turns nothing on.
-func TestNewGroupsNeverTurnsOnMessenger(t *testing.T) {
-	chats := map[string]bool{"messenger": true}
+// --new-groups messenger (with --new-chats messenger) reaches Messenger: a
+// group there is no longer unsupported (it is notConnected, as nothing is
+// signed in), and every other network's still is. Handed the option
+// without its new chats, Messenger starts none.
+func TestNewGroupsMessengerTurnsOnMessengerOnly(t *testing.T) {
+	chats := map[string]bool{"instagram": true, "messenger": true, "linkedin": true}
 	groups, ok := parseNewGroups("messenger", chats)
-	if !ok {
-		t.Fatalf("--new-groups messenger with --new-chats messenger was refused")
-	}
-	if groups["messenger"] || len(groups) != 0 {
-		t.Errorf("--new-groups messenger turned on %v, want nothing", groups)
+	if !ok || !groups["messenger"] || len(groups) != 1 {
+		t.Fatalf("--new-groups messenger with --new-chats messenger gave %v, %v", groups, ok)
 	}
 	dir := t.TempDir()
 	var key [32]byte
@@ -535,25 +533,33 @@ func TestNewGroupsNeverTurnsOnMessenger(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	// Even handed the option directly, Messenger starts no group (it is no
-	// NewGroupSender at all), and naming it turns on no other network's.
+	tried := groupsAnswer(t, networks(st, dir, key, network.Emit(func(map[string]any) {}), options{newChats: chats, newGroups: groups}),
+		func(name string) wire.Kind {
+			if name == "messenger" {
+				return wire.NotConnected
+			}
+			return wire.Unsupported
+		})
+	if !tried["messenger"] || !tried["whatsapp"] || !tried["instagram"] || !tried["linkedin"] {
+		t.Errorf("every network was not asked: %v", tried)
+	}
 	nets := networks(st, dir, key, network.Emit(func(map[string]any) {}),
-		options{newChats: map[string]bool{"instagram": true, "messenger": true}, newGroups: map[string]bool{"messenger": true}})
+		options{newChats: map[string]bool{"instagram": true}, newGroups: map[string]bool{"messenger": true}})
 	for _, n := range nets {
-		if n.Name() != "messenger" {
-			continue
-		}
-		if _, ok := n.(network.NewGroupSender); ok {
-			t.Errorf("Messenger can start a group")
-		}
 		// Finding his Messenger groups needs no flag (Ruling 6).
-		if _, ok := n.(network.GroupFinder); !ok {
+		if _, ok := n.(network.GroupFinder); n.Name() == "messenger" && !ok {
 			t.Errorf("Messenger can't find his groups")
 		}
 	}
-	tried := groupsAnswer(t, nets, func(name string) wire.Kind { return wire.Unsupported })
-	if !tried["whatsapp"] || !tried["instagram"] || !tried["linkedin"] {
-		t.Errorf("WhatsApp, Instagram and LinkedIn were not all asked: %v", tried)
+	tried = groupsAnswer(t, nets, func(name string) wire.Kind { return wire.Unsupported })
+	if !tried["messenger"] {
+		t.Errorf("Messenger was not asked: %v", tried)
+	}
+	bin := buildHelper(t)
+	err = exec.Command(bin, "--data", filepath.Join(t.TempDir(), "connect"), "--new-groups", "messenger").Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 2 {
+		t.Errorf("--new-groups messenger alone ended with %v, want exit code 2", err)
 	}
 }
 
@@ -662,7 +668,8 @@ func groupsAnswer(t *testing.T, nets []network.Network, want func(name string) w
 		if !ok {
 			continue // no way to start one at all
 		}
-		// Only WhatsApp's groups take a name. LinkedIn's members are member IDs.
+		// Only WhatsApp's groups take a name. LinkedIn's members are member
+		// IDs; Instagram's and Messenger's take these as their IDs.
 		g := &network.NewGroup{Members: []network.Recipient{{UserID: "2000011"}, {UserID: "2000022"}}}
 		switch n.Name() {
 		case "whatsapp":

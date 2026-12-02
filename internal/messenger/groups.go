@@ -14,12 +14,9 @@ import (
 // listings name them. An encrypted group ("<id>@g.us") is stored with no
 // members when its first line makes it (encryptedChatFor), so until a
 // listing names its people it is never found, and the answer is none,
-// never another group. Messenger starts no group in
-// this version: a new Messenger group would not be end-to-end encrypted
-// (the library makes only an unencrypted one, and every new Messenger chat
-// here is encrypted), so Messenger is no network.NewGroupSender, `send`
-// with `group` is unsupported, and the task gate admits no group-creation
-// task.
+// never another group. A send to several people (SendToGroup) and new
+// groups, which are not end-to-end encrypted, are newgroup.go's, only with
+// --new-groups messenger.
 
 var _ network.GroupFinder = (*Messenger)(nil)
 
