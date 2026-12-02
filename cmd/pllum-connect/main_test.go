@@ -717,6 +717,38 @@ func TestPeopleSearchInstagramTurnsOnInstagramsSearch(t *testing.T) {
 	}
 }
 
+// --people-search messenger reaches Messenger's search (notConnected, as
+// nothing is signed in); without it Messenger's stays unsupported.
+func TestPeopleSearchMessengerTurnsOnMessengersSearch(t *testing.T) {
+	dir := t.TempDir()
+	var key [32]byte
+	st, err := store.Open(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	emit := network.Emit(func(map[string]any) {})
+	for _, on := range []bool{false, true} {
+		for _, n := range networks(st, dir, key, emit, options{peopleSearch: map[string]bool{"messenger": on}}) {
+			defer n.Stop()
+			m, ok := n.(*messenger.Messenger)
+			if !ok {
+				continue
+			}
+			if err := m.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			want := wire.Unsupported
+			if on {
+				want = wire.NotConnected
+			}
+			if _, err := m.SearchPeople(context.Background(), "invented query"); wire.KindOf(err) != want {
+				t.Errorf("--people-search messenger %v: SearchPeople gave %v, want %s", on, err, want)
+			}
+		}
+	}
+}
+
 func TestUnknownPeopleSearchNetworkStopsTheStart(t *testing.T) {
 	for list, want := range map[string]bool{
 		"instagram": true, "instagram,messenger,linkedin": true, "messenger, linkedin": true, "": true,

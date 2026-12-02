@@ -82,10 +82,10 @@ func (m *Messenger) startQueue(gen int) {
 	}()
 }
 
-// queuePushedBack tells the queue and the new chats that Meta pushed back
-// with kind, for live work as for its own (a send, a restore, either
-// socket): each holds a day, on this network and on the other Meta
-// network.
+// queuePushedBack tells the queue, the new chats and the people searches
+// that Meta pushed back with kind, for live work as for its own (a send, a
+// restore, a search, either socket): each holds a day, on this network and
+// on the other Meta network.
 func (m *Messenger) queuePushedBack(kind wire.Kind) {
 	switch kind {
 	case wire.RateLimited, wire.Checkpoint, meta.ReconnectNeeded, meta.Banned, wire.RegistrationUnclear, wire.Unsupported:
@@ -97,9 +97,9 @@ func (m *Messenger) queuePushedBack(kind wire.Kind) {
 	}
 }
 
-// HoldQueue holds the network's history queue and its new chats a day
-// (network.QueueHolder): for a Meta pushback, this network's or the other
-// Meta network's. It passes nothing on.
+// HoldQueue holds the network's history queue, its new chats and its
+// people searches a day (network.QueueHolder): for a Meta pushback, this
+// network's or the other Meta network's. It passes nothing on.
 func (m *Messenger) HoldQueue(kind wire.Kind) {
 	if m.bq != nil {
 		m.bq.PushedBack(kind)
@@ -107,10 +107,14 @@ func (m *Messenger) HoldQueue(kind wire.Kind) {
 	if m.newChats != nil {
 		m.newChats.Hold(kind)
 	}
+	if m.searches != nil {
+		m.searches.Hold(kind)
+	}
 }
 
 // HoldWith makes every Meta pushback on this network hold peer's history
-// queue and new chats too (Instagram's). Call it before Start.
+// queue, new chats and people searches too (Instagram's). Call it before
+// Start.
 func (m *Messenger) HoldWith(peer network.QueueHolder) *Messenger {
 	m.metaPeer = peer
 	return m

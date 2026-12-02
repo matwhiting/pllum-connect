@@ -26,11 +26,22 @@ import (
 // that began while it waited goes alone. Otherwise it is not made
 // (notConnected), and the queue asks again after its gap.
 func (m *Messenger) request(ctx context.Context, gen int, fn func(ctx context.Context) error) error {
+	return m.requestWhen(ctx, gen, nil, fn)
+}
+
+// requestWhen is request, asked only if may (when given) still holds once
+// the request's turn in the pace has come, right before it is asked; else
+// nothing is asked and it is notConnected.
+func (m *Messenger) requestWhen(ctx context.Context, gen int, may func() bool, fn func(ctx context.Context) error) error {
 	live := func() bool { return m.current(gen) }
 	if network.IsBacklog(ctx) {
 		live = func() bool {
 			return m.current(gen) && m.traffic.Quiet(m.clock.Now(), network.BacklogQuiet) && (m.bq == nil || m.bq.MayAsk())
 		}
+	}
+	if may != nil {
+		current := live
+		live = func() bool { return current() && may() }
 	}
 	return m.sess.Request(ctx, live, func(ctx context.Context) error {
 		end := m.traffic.Begin(ctx, m.clock.Now())

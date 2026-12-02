@@ -31,9 +31,10 @@ import (
 
 // msgrWriter is every write the adapter makes to Messenger, and nothing
 // else: the main socket's ExecuteTasks, handed only a SendMessageTask, a
-// SendReactionTask, a ThreadMarkReadTask or a MuteThreadTask, and, inside a
+// SendReactionTask, a ThreadMarkReadTask or a MuteThreadTask, inside a
 // new chat only (newchat.go), a CreateThreadTask, a CreateWhatsAppThreadTask
-// or one of the follow-up tasks newChatSubtasks admits (execute refuses any
+// or one of the follow-up tasks newChatSubtasks admits, and, inside a people
+// search only (search.go), its typeahead's two tasks (execute refuses any
 // other before it is called, and metaWriter again); whatsmeow's
 // SendFBMessage and MarkRead for the encrypted chats; DownloadFB, an
 // encrypted file's download; Upload, a file for an unencrypted chat
@@ -111,13 +112,15 @@ func (w metaWriter) UploadFB(ctx context.Context, plaintext []byte, mediaType wh
 
 // allowedWrite reports whether a task is one of the writes the adapter may
 // make: the four, anywhere; a new chat's thread creation and its admitted
-// follow-up tasks (newChatTask), only under a new chat's context.
+// follow-up tasks (newChatTask), only under a new chat's context; a people
+// search's two tasks (searchTask), only under a search's context, which
+// only SearchPeople makes and only with --people-search messenger.
 func allowedWrite(ctx context.Context, task socket.Task) bool {
 	switch task.(type) {
 	case *socket.SendMessageTask, *socket.SendReactionTask, *socket.ThreadMarkReadTask, *socket.MuteThreadTask:
 		return true
 	}
-	return inNewChat(ctx) && newChatTask(task)
+	return (inNewChat(ctx) && newChatTask(task)) || (inSearch(ctx) && searchTask(task))
 }
 
 // writerFor is the writer of the real clients; nil for any other.
@@ -135,8 +138,10 @@ func writerFor(cli msgrClient, e e2eeClient) msgrWriter {
 
 // execute asks Meta one write task through the pace. A task that is not
 // one of the writes allowed (allowedWrite; a new chat's tasks only while
-// the network may start new chats) is refused before anything is asked. ran reports
-// whether the request reached the client (raw is then its own error).
+// the network may start new chats), or a search's task (asked only by
+// SearchPeople, both in one turn), is refused before anything is asked. ran
+// reports whether the request reached the client (raw is then its own
+// error).
 func (m *Messenger) execute(ctx context.Context, gen int, w msgrWriter, task socket.Task) (resp *table.LSTable, ran bool, raw, err error) {
 	return m.executeThen(ctx, gen, w, task, nil)
 }
@@ -149,6 +154,9 @@ func (m *Messenger) executeThen(ctx context.Context, gen int, w msgrWriter, task
 	}
 	if newChatTask(task) && m.newChats == nil {
 		return nil, false, nil, errNotAllowed // without --new-chats messenger
+	}
+	if searchTask(task) {
+		return nil, false, nil, errNotAllowed // only SearchPeople asks one
 	}
 	ran, raw, err = m.ask(ctx, gen, func(ctx context.Context) (err error) {
 		if first != nil {
@@ -166,7 +174,13 @@ func (m *Messenger) executeThen(ctx context.Context, gen int, w msgrWriter, task
 // the client (raw is then the client's own error); when it did not, err is
 // why (the pace's block, a wait cut short, or the run ended).
 func (m *Messenger) ask(ctx context.Context, gen int, fn func(ctx context.Context) error) (ran bool, raw, err error) {
-	err = m.request(ctx, gen, func(ctx context.Context) error {
+	return m.askWhen(ctx, gen, nil, fn)
+}
+
+// askWhen is ask, asked only if may (when given) still holds once its turn
+// in the pace has come (requestWhen).
+func (m *Messenger) askWhen(ctx context.Context, gen int, may func() bool, fn func(ctx context.Context) error) (ran bool, raw, err error) {
+	err = m.requestWhen(ctx, gen, may, func(ctx context.Context) error {
 		ran = true
 		raw = fn(ctx)
 		return raw
