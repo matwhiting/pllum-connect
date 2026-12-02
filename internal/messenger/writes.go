@@ -33,8 +33,9 @@ import (
 // else: the main socket's ExecuteTasks, handed only a SendMessageTask, a
 // SendReactionTask, a ThreadMarkReadTask or a MuteThreadTask, inside a
 // new chat only (newchat.go), a CreateThreadTask, a CreateWhatsAppThreadTask
-// or one of the follow-up tasks newChatSubtasks admits, and, inside a people
-// search only (search.go), its typeahead's two tasks (execute refuses any
+// or one of the follow-up tasks newChatSubtasks admits, inside a people
+// search only (search.go), its typeahead's two tasks, and, inside a new
+// group only (newgroup.go), its one creation task (execute refuses any
 // other before it is called, and metaWriter again); whatsmeow's
 // SendFBMessage and MarkRead for the encrypted chats; DownloadFB, an
 // encrypted file's download; Upload, a file for an unencrypted chat
@@ -114,13 +115,16 @@ func (w metaWriter) UploadFB(ctx context.Context, plaintext []byte, mediaType wh
 // make: the four, anywhere; a new chat's thread creation and its admitted
 // follow-up tasks (newChatTask), only under a new chat's context; a people
 // search's two tasks (searchTask), only under a search's context, which
-// only SearchPeople makes and only with --people-search messenger.
+// only SearchPeople makes and only with --people-search messenger; a new
+// group's creation (newGroupTask), only under a new group's context, which
+// only a new group's job makes and only with --new-groups messenger.
 func allowedWrite(ctx context.Context, task socket.Task) bool {
 	switch task.(type) {
 	case *socket.SendMessageTask, *socket.SendReactionTask, *socket.ThreadMarkReadTask, *socket.MuteThreadTask:
 		return true
 	}
-	return (inNewChat(ctx) && newChatTask(task)) || (inSearch(ctx) && searchTask(task))
+	return (inNewChat(ctx) && newChatTask(task)) || (inSearch(ctx) && searchTask(task)) ||
+		(inNewGroup(ctx) && newGroupTask(task))
 }
 
 // writerFor is the writer of the real clients; nil for any other.
@@ -138,10 +142,10 @@ func writerFor(cli msgrClient, e e2eeClient) msgrWriter {
 
 // execute asks Meta one write task through the pace. A task that is not
 // one of the writes allowed (allowedWrite; a new chat's tasks only while
-// the network may start new chats), or a search's task (asked only by
-// SearchPeople, both in one turn), is refused before anything is asked. ran
-// reports whether the request reached the client (raw is then its own
-// error).
+// the network may start new chats, a new group's only while it may start
+// new groups), or a search's task (asked only by SearchPeople, both in one
+// turn), is refused before anything is asked. ran reports whether the
+// request reached the client (raw is then its own error).
 func (m *Messenger) execute(ctx context.Context, gen int, w msgrWriter, task socket.Task) (resp *table.LSTable, ran bool, raw, err error) {
 	return m.executeThen(ctx, gen, w, task, nil)
 }
@@ -149,16 +153,25 @@ func (m *Messenger) execute(ctx context.Context, gen int, w msgrWriter, task soc
 // executeThen is execute with first run just before the task leaves, after
 // the pace; if first fails, nothing is asked.
 func (m *Messenger) executeThen(ctx context.Context, gen int, w msgrWriter, task socket.Task, first func() error) (resp *table.LSTable, ran bool, raw, err error) {
+	return m.executeWhen(ctx, gen, w, task, nil, first)
+}
+
+// executeWhen is executeThen, asked only if may (when given) still holds
+// once its turn in the pace has come (askWhen).
+func (m *Messenger) executeWhen(ctx context.Context, gen int, w msgrWriter, task socket.Task, may func() bool, first func() error) (resp *table.LSTable, ran bool, raw, err error) {
 	if task == nil || !allowedWrite(ctx, task) {
 		return nil, false, nil, errNotAllowed
 	}
 	if newChatTask(task) && m.newChats == nil {
 		return nil, false, nil, errNotAllowed // without --new-chats messenger
 	}
+	if newGroupTask(task) && !m.newGroups {
+		return nil, false, nil, errNotAllowed // without --new-groups messenger
+	}
 	if searchTask(task) {
 		return nil, false, nil, errNotAllowed // only SearchPeople asks one
 	}
-	ran, raw, err = m.ask(ctx, gen, func(ctx context.Context) (err error) {
+	ran, raw, err = m.askWhen(ctx, gen, may, func(ctx context.Context) (err error) {
 		if first != nil {
 			if err := first(); err != nil {
 				return err

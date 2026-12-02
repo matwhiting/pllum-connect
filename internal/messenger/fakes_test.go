@@ -231,6 +231,9 @@ type fakeMeta struct {
 	taskAnswer  func(t socket.Task) *table.LSTable // Meta's answer to any other write task (by default an empty one)
 	hook        func(name string)                  // called once a write is answered, outside the fake's lock
 	files       map[string][]byte
+	// groupsMade counts the groups CreateGroupTask made: by default its
+	// answer replaces the asked thread with madeGroup(groupsMade).
+	groupsMade int
 
 	// clock is the time the pace runs on; calls are the requests made, with
 	// the time each went.
@@ -887,6 +890,8 @@ func taskName(task socket.Task) string {
 		return "CreateThreadTask"
 	case *socket.CreateWhatsAppThreadTask:
 		return "CreateWhatsAppThreadTask"
+	case *socket.CreateGroupTask:
+		return "CreateGroupTask"
 	case *table.LSIssueNewTask:
 		return "LSIssueNewTask"
 	case *socket.SearchUserTask:
@@ -962,6 +967,11 @@ func (w fakeWriter) ExecuteTasks(ctx context.Context, tasks ...socket.Task) (*ta
 		if a := f.taskAnswer(tasks[0]); a != nil {
 			return a, nil
 		}
+	}
+	if t, ok := tasks[0].(*socket.CreateGroupTask); ok {
+		f.groupsMade++
+		return &table.LSTable{LSReplaceOptimisticThread: []*table.LSReplaceOptimisticThread{
+			{ThreadKey1: t.SendPayload.ThreadID, ThreadKey2: madeGroup(f.groupsMade)}}}, nil
 	}
 	return &table.LSTable{}, nil
 }

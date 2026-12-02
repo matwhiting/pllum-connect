@@ -43,6 +43,12 @@ type sendRequest struct {
 	WAID     string `json:"waID,omitempty"`    // an encrypted chat's reaction: the message ID it goes under
 	NewChat  bool   `json:"newChat,omitempty"` // a new chat's first message (newchat.go): no chat row until Meta takes it
 	Person   string `json:"person,omitempty"`  // a new chat's person, by FBID
+	// A new group's first message (newgroup.go): its group, kept until
+	// Meta has made it and after.
+	Group *groupRequest `json:"group,omitempty"`
+	// ToGroup: a send to several people that went into their group, as an
+	// ordinary send (sendStatus names the group).
+	ToGroup bool `json:"toGroup,omitempty"`
 }
 
 // sendProgress is how far a send got, kept in its row's message before
@@ -54,7 +60,8 @@ type sendProgress struct {
 	Height     int    `json:"height,omitempty"`
 	TextSent   bool   `json:"textSent,omitempty"` // the text of a text-and-file went
 	TextLineID string `json:"textLineID,omitempty"`
-	Asking     bool   `json:"asking,omitempty"` // a message is asked and its answer not yet kept
+	Asking     bool   `json:"asking,omitempty"`     // a message is asked and its answer not yet kept
+	GroupAsked bool   `json:"groupAsked,omitempty"` // a new group's CreateGroupTask is asked (newgroup.go)
 }
 
 // progressOf is a row's progress.
@@ -111,6 +118,12 @@ func newMessageID() watypes.MessageID {
 // text went is the same send, and goes on with what it has; any other
 // failed send is done, and the key makes a new send.
 func (m *Messenger) Send(ctx context.Context, o network.Outgoing) (string, error) {
+	return m.send(ctx, o, false)
+}
+
+// send is Send; toGroup marks a send to several people that goes into
+// their group (newgroup.go), so sendStatus names the group.
+func (m *Messenger) send(ctx context.Context, o network.Outgoing, toGroup bool) (string, error) {
 	if o.ClientID != "" {
 		if chat, ok := m.st.ChatFor(Name, o.ChatID); ok {
 			prev, held, err := m.keyed(o.ClientID, chat)
@@ -144,7 +157,7 @@ func (m *Messenger) Send(ctx context.Context, o network.Outgoing) (string, error
 			return "", errNotOnNetwork
 		}
 	}
-	req := sendRequest{Text: o.Text, Kind: "text"}
+	req := sendRequest{Text: o.Text, Kind: "text", ToGroup: toGroup}
 	if !strings.HasPrefix(o.ReplyTo, "beeper:") {
 		req.ReplyTo = o.ReplyTo // a line only Beeper's copy holds has no ID Meta knows
 	}
@@ -258,28 +271,40 @@ func (m *Messenger) SendState(messageID string) network.SendState {
 	if err != nil || !ok {
 		return network.SendState{State: network.SendUnknown}
 	}
+	st := network.SendState{State: network.SendSending}
 	switch o.State {
 	case store.OutSent:
-		return network.SendState{State: network.SendSent}
+		st.State = network.SendSent
 	case store.OutFailed:
-		return network.SendState{State: network.SendFailed, Kind: wire.Kind(o.Fail)}
+		st.State, st.Kind = network.SendFailed, wire.Kind(o.Fail)
 	case store.OutUnknown:
-		return network.SendState{State: network.SendUnknown}
+		st.State = network.SendUnknown
 	}
-	return network.SendState{State: network.SendSending}
+	// A send to several people names its group once the store holds it.
+	var req sendRequest
+	if json.Unmarshal(o.Request, &req) == nil && (req.Group != nil || req.ToGroup) && !strings.HasPrefix(o.ChatID, newGroupPrefix) {
+		if held, ok := m.st.ChatFor(Name, o.ChatID); ok {
+			st.ChatID = held
+		}
+	}
+	return st
 }
 
 // forgetCutOff settles every write still sending when the helper stopped.
 // One that may have reached Meta (a reaction, or a message being asked) is
 // unknown and never sent again. A send that never asked a message (its
 // turn never came, or only its upload went) failed: refused, or unclear
-// when its text went; its key sends it again with what it has.
+// when its text went; its key sends it again with what it has. A new
+// group's send is settled as cutOffGroup says.
 func (m *Messenger) forgetCutOff() {
 	rows, err := m.st.OutgoingSending(Name)
 	if err != nil {
 		return
 	}
 	for _, o := range rows {
+		if m.cutOffGroup(o) {
+			continue
+		}
 		p := progressOf(o)
 		switch {
 		case o.Kind != outMessage || p.Asking:
@@ -307,11 +332,18 @@ func (m *Messenger) beginSends() (context.Context, bool) {
 
 // failStopped fails a send whose turn came after the helper began
 // stopping: nothing of it was asked now, so refused, or unclear when its
-// text went in an earlier try (as forgetCutOff has it).
+// text went in an earlier try (as forgetCutOff has it); a new group never
+// asked is notConnected (never refused, which Pllum reads as Meta saying
+// no), keeping its counts.
 func (m *Messenger) failStopped(id string) {
 	kind := wire.Refused
-	if o, ok, err := m.st.Outgoing(Name, id); err == nil && ok && progressOf(o).TextSent {
-		kind = wire.Unclear
+	if o, ok, err := m.st.Outgoing(Name, id); err == nil && ok {
+		switch {
+		case neverAskedGroup(o):
+			kind = wire.NotConnected
+		case progressOf(o).TextSent:
+			kind = wire.Unclear
+		}
 	}
 	m.fail(id, kind)
 }
@@ -348,6 +380,10 @@ func (m *Messenger) deliver(id string) {
 	var req sendRequest
 	if json.Unmarshal(o.Request, &req) != nil {
 		m.fail(id, wire.Internal)
+		return
+	}
+	if req.Group != nil {
+		m.deliverGroup(id, o, req)
 		return
 	}
 	if req.NewChat {
@@ -528,18 +564,22 @@ func (s *sender) message(file bool, reply store.Line) (lineID string, ms int64, 
 	if err != nil {
 		return "", 0, sentRefused
 	}
-	task := &socket.SendMessageTask{ThreadId: s.thread, Otid: n, Source: table.MESSENGER_INBOX_IN_THREAD,
-		InitiatingSource: table.FACEBOOK_INBOX, SendType: table.TEXT, SyncGroup: 1}
+	task := textTask(s.thread, n, s.req.Text)
 	if file {
-		task.SendType, task.AttachmentFBIds = table.MEDIA, []int64{s.p.Attachment}
-	} else {
-		task.Text = s.req.Text
+		task.Text, task.SendType, task.AttachmentFBIds = "", table.MEDIA, []int64{s.p.Attachment}
 	}
 	if reply.ID != "" {
 		who, _ := strconv.ParseInt(reply.SenderID, 10, 64)
 		task.ReplyMetaData = &socket.ReplyMetaData{ReplyMessageId: reply.ID, ReplySourceType: 1, ReplyType: 0, ReplySender: who}
 	}
 	return s.sendTask(task, otid)
+}
+
+// textTask is the SendMessageTask of a text on an unencrypted thread, under
+// its offline threading ID.
+func textTask(thread, otid int64, text string) *socket.SendMessageTask {
+	return &socket.SendMessageTask{ThreadId: thread, Otid: otid, Source: table.MESSENGER_INBOX_IN_THREAD,
+		InitiatingSource: table.FACEBOOK_INBOX, SendType: table.TEXT, SyncGroup: 1, Text: text}
 }
 
 // content is an encrypted message's content: the text, or the uploaded
