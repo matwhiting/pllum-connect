@@ -133,3 +133,45 @@ Every change, and nothing else:
   `SendMessage` is one request, never followed.
 - Drop it when the library starts groups with a first message and the
   origin token and can send without retrying.
+
+## 6. A search is tried once and logs nothing (2026-12-02)
+
+- `pkg/linkedingo/search.go`: `Search` adds `.WithoutRetry()` (change 2)
+  to its request chain and runs it under a logger that writes nowhere
+  (`zerolog.New(io.Discard)` on its context, whatever logger the caller's
+  context carries, the default context logger included). Its own two log
+  lines that carried the search words (`Str("keywords", …)`) and the raw
+  answer (`RawJSON("response", …)`) go, with the counts line that hung off
+  the first. A failed connection's `*url.Error`, which names the URL and so
+  the search words, is kept to the address without its query, and
+  `DoRaw`'s `"failed to send request: %w"` around it made again in the same
+  shape (`errors.Is`/`errors.As` find what they found before).
+  `SearchResult` gains `PublicIdentifier string` and `Headline string`,
+  read from each profile entity's `publicIdentifier` and `headline` keys
+  (a string, or attributed text `{"text": …}`); either is empty when the
+  answer carries none, and a value in any other shape is empty too, never a
+  failed search. The query string, headers, query ID and result types are
+  unchanged.
+- Why: `DoRaw` tries a request that fails on the network, or gets a 502,
+  503 or 504, up to five more times, so one search could reach LinkedIn up
+  to six times: a burst a person typing in linkedin.com's New message never
+  makes. And the library logged the search words on every log line of the
+  search, the raw answer (names, headlines, IDs) when it found no one, and,
+  in `DoRaw`, the request's URL, which carries the search words, on every
+  request. Pllum Connect's search text and results are never logged
+  (`internal/quiet` already silences zerolog; this keeps them out of any
+  logger the library is later given). Pllum Connect asks it once per
+  search, only with `--people-search linkedin`, at most 10 an hour and 30 a
+  day, never while LinkedIn is paused, and shows the public ID and headline
+  as the found person's username and detail. The entity keys are LinkedIn's
+  dash profile's, as the library's own profile reads use
+  (`publicIdentifier`), and were not checked against a recorded typeahead
+  answer; a key LinkedIn does not send leaves its field empty.
+- Test: `pkg/linkedingo/search_pllum_test.go` (fake round-trippers; no
+  request leaves the machine): the query is exactly the web's; a 502, 503,
+  504 or a network error is one request, and a 307 or 308 one request,
+  never followed; no logger (the context's or the default) gets the search
+  words, the URL or the answer, whatever LinkedIn answers; a failed
+  connection's error holds no search words and keeps its shape; the public
+  ID and headline are read in both shapes, and are empty when absent or odd.
+- Drop it when the library searches once and logs no keywords.

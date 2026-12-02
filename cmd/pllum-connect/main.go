@@ -255,14 +255,13 @@ func networks(st *store.Store, dir string, key [32]byte, emit network.Emit, opts
 	if opts.newGroups[whatsapp.Name] {
 		wa.WithNewGroups()
 	}
-	return []network.Network{
-		wa,
-		ig,
-		m,
-		// Its groups need its new chats (Options.NewGroups alone turns nothing on).
-		linkedin.New(st, dir, key, emit.For(linkedin.Name), linkedin.Options{Media: media, HistoryQueue: opts.historyQueue,
-			NewChats: opts.newChats[linkedin.Name], NewGroups: opts.newGroups[linkedin.Name]}),
+	// Its groups need its new chats (Options.NewGroups alone turns nothing on).
+	li := linkedin.New(st, dir, key, emit.For(linkedin.Name), linkedin.Options{Media: media, HistoryQueue: opts.historyQueue,
+		NewChats: opts.newChats[linkedin.Name], NewGroups: opts.newGroups[linkedin.Name]})
+	if opts.peopleSearch[linkedin.Name] {
+		li.WithPeopleSearch()
 	}
+	return []network.Network{wa, ig, m, li}
 }
 
 var errLocked = errors.New("locked")

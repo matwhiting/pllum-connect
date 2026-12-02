@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/matwhiting/pllum-connect/internal/instagram"
+	"github.com/matwhiting/pllum-connect/internal/linkedin"
 	"github.com/matwhiting/pllum-connect/internal/messenger"
 	"github.com/matwhiting/pllum-connect/internal/network"
 	"github.com/matwhiting/pllum-connect/internal/store"
@@ -744,6 +745,38 @@ func TestPeopleSearchMessengerTurnsOnMessengersSearch(t *testing.T) {
 			}
 			if _, err := m.SearchPeople(context.Background(), "invented query"); wire.KindOf(err) != want {
 				t.Errorf("--people-search messenger %v: SearchPeople gave %v, want %s", on, err, want)
+			}
+		}
+	}
+}
+
+// --people-search linkedin reaches LinkedIn's search (notConnected, as
+// nothing is signed in); without it LinkedIn's stays unsupported.
+func TestPeopleSearchLinkedInTurnsOnLinkedInsSearch(t *testing.T) {
+	dir := t.TempDir()
+	var key [32]byte
+	st, err := store.Open(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	emit := network.Emit(func(map[string]any) {})
+	for _, on := range []bool{false, true} {
+		for _, n := range networks(st, dir, key, emit, options{peopleSearch: map[string]bool{"linkedin": on}}) {
+			defer n.Stop()
+			li, ok := n.(*linkedin.LinkedIn)
+			if !ok {
+				continue
+			}
+			if err := li.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			want := wire.Unsupported
+			if on {
+				want = wire.NotConnected
+			}
+			if _, err := li.SearchPeople(context.Background(), "invented query"); wire.KindOf(err) != want {
+				t.Errorf("--people-search linkedin %v: SearchPeople gave %v, want %s", on, err, want)
 			}
 		}
 	}

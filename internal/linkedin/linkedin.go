@@ -85,6 +85,10 @@ type liClient interface {
 	// his text to 2 to 10 members, under the origin token, asked once.
 	NewGroupChat(ctx context.Context, participants []linkedingo.URN, text string, originToken string) (*linkedingo.MessageSentResponse, error)
 	UploadMedia(ctx context.Context, mediaUploadType linkedingo.MediaUploadType, filename, contentType string, size int, r io.Reader) (linkedingo.URN, error)
+	// Search is the patched library's (PLLUM-CHANGES.md, change 6): the
+	// messaging typeahead, asked once, logging nothing. Only SearchPeople
+	// asks it (search.go), only with --people-search linkedin.
+	Search(ctx context.Context, keywords string) ([]linkedingo.SearchResult, error)
 	SendReaction(ctx context.Context, messageURN linkedingo.URN, emoji string) error
 	RemoveReaction(ctx context.Context, messageURN linkedingo.URN, emoji string) error
 	MarkConversationRead(ctx context.Context, convURNs ...linkedingo.URN) (*linkedingo.MarkThreadReadResponse, error)
@@ -226,6 +230,13 @@ type LinkedIn struct {
 	// Options.NewChats only.
 	newGroups bool
 
+	// People search (search.go). searches is always there, so any pushback
+	// holds searches a day whether or not search is on (a later start with
+	// --people-search linkedin finds the hold); peopleSearch
+	// (WithPeopleSearch) is whether one may be asked.
+	searches     *network.Searches
+	peopleSearch bool
+
 	// The media folder every network shares (media.go).
 	media *mediacache.Cache
 }
@@ -279,12 +290,12 @@ func New(st *store.Store, dir string, key [32]byte, emit network.Emit, opts Opti
 			l.newGroups = true
 		}
 	}
-	if l.bq != nil || l.newChats != nil {
-		// Any pause status, live work's included, holds the queue and the
-		// new chats a day: a pause ends the run, so the queue would not see
-		// it otherwise.
-		l.pause.pushedBack = func() { l.queuePushedBack(wire.RateLimited) }
-	}
+	l.searches = &network.Searches{Values: l.values, Clock: networkClock{l}, Dir: dir, Name: Name}
+	// Any pause status, live work's included, holds the queue, the new
+	// chats and the people searches a day: a pause ends the run, so the
+	// queue would not see it otherwise, and a pause alone is not one of
+	// the holds a search reads (network.NetworkHeld).
+	l.pause.pushedBack = func() { l.queuePushedBack(wire.RateLimited) }
 	return l
 }
 
