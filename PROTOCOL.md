@@ -42,6 +42,7 @@ The contract between Pllum and this helper. Pllum refuses any other protocol ver
 | `setMuted` | `chatID`, `muted` | `{}` |
 | `media` | `chatID`, `messageID` | `path` (a file under `connect/media/`, sealed: see Media at rest) |
 | `counts` | — | `chats`, `messages`, `imported`, `matched`, `unplacedChats`, `oldestMs`\|null, `nearMisses` (optional) |
+| `messageCounts` | `sinceMs`? (0 when missing) | `counts: {"<chatID>": n}`: for each one-to-one chat, the lines that show (not early, hidden or deleted, and with text or media) from `sinceMs` on, his and theirs; never a group, and a chat with none is left out. Read from the store in one grouped query; counts and chat IDs only; added 2026-12-08. An older helper answers `unknownMethod` |
 | `signIn` | — | `url`, `donePattern`, `cookieDomain`, `required: [String]`, `optional: [String]`, `userAgent`; `unsupported` for a network with no sign-in page |
 | `encryptedHistory` | — | `state`: `noBackup`\|`needsPIN`\|`restored`\|`skipped`; `unsupported` for a network with none |
 | `restoreHistory` | `pin` (a string; `""` skips; missing is `badRequest`) | `{}`; errors `pinWrong` (with `attemptsRemaining`?), `pinLimit`; `unsupported` for a network with none |
@@ -151,5 +152,5 @@ A network without one answers `unsupported` to its method (`OlderPages` is simpl
 
 `Session` is `map[string]string` whose `String`, `GoString` and `Format` all give `[session redacted]`, so no `fmt` verb prints a cookie.
 
-Reads (`chats`, `chat`, `messages`, `search`, `findChats`, `counts`) are answered by `server` from `store` for every network; a network only writes into the store.
+Reads (`chats`, `chat`, `messages`, `search`, `findChats`, `counts`, `messageCounts`) are answered by `server` from `store` for every network; a network only writes into the store.
 

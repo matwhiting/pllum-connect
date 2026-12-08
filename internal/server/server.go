@@ -881,4 +881,19 @@ var reads = map[string]readHandler{
 	"counts": func(st *store.Store, network string, _ json.RawMessage) (any, error) {
 		return st.Counts(network)
 	},
+	// messageCounts is each one-to-one chat's count of lines that show
+	// since sinceMs, both sides; never a group. Pllum sorts its people by it.
+	"messageCounts": func(st *store.Store, network string, params json.RawMessage) (any, error) {
+		var p struct {
+			SinceMs int64 `json:"sinceMs"`
+		}
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		counts, err := st.MessageCounts(network, p.SinceMs)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"counts": counts}, nil
+	},
 }

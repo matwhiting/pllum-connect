@@ -94,3 +94,34 @@ func (s *Store) nearMisses(network string) (int, error) {
 	end()
 	return misses, nil
 }
+
+// MessageCounts counts, for each one-to-one chat of a network, the lines that
+// show (visible) from sinceMs on, his and theirs, in one grouped query; a
+// group is never counted. Counts and chat IDs only: no text is read. Chats
+// with none are left out, and a network with none gives an empty map.
+func (s *Store) MessageCounts(network string, sinceMs int64) (map[string]int, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT chat_id, count(*) FROM messages
+			WHERE network = ?1 AND ts_ms >= ?2 AND `+visible+`
+			AND chat_id IN (SELECT chat_id FROM chats WHERE network = ?1 AND kind = 'single')
+			GROUP BY chat_id`, network, sinceMs)
+	if err != nil {
+		return nil, dbErr(err)
+	}
+	defer rows.Close()
+	counts := map[string]int{}
+	for rows.Next() {
+		var chat string
+		var n int
+		if err := rows.Scan(&chat, &n); err != nil {
+			return nil, dbErr(err)
+		}
+		counts[chat] = n
+	}
+	if err := rows.Err(); err != nil {
+		return nil, dbErr(err)
+	}
+	return counts, nil
+}
