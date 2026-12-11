@@ -100,12 +100,14 @@ type Outgoing struct {
 }
 
 // SendState is what `sendStatus` answers. Kind is set only when State is
-// SendFailed. ChatID is the chat a send by address (To or Group) went to,
+// SendFailed, and FailStep with it when the network kept the step the send
+// failed at (writefail's words). ChatID is the chat a send by address (To or Group) went to,
 // once the store holds it, and NotAdded how many of a new group's members
 // the network would not add; each is left out of the answer when unset.
 type SendState struct {
 	State    string
 	Kind     wire.Kind
+	FailStep string
 	ChatID   string
 	NotAdded int
 }

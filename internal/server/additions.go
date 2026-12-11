@@ -87,6 +87,10 @@ func (s *server) sendStatus(ctx context.Context, n network.Network, params json.
 	if st.Kind != "" {
 		r["kind"] = wire.KindOf(&wire.Error{Kind: st.Kind})
 	}
+	// failStep is optional: the step a failed send failed at, when kept.
+	if st.State == network.SendFailed && st.FailStep != "" {
+		r["failStep"] = st.FailStep
+	}
 	// A send by address names the chat it went to once stored, and a new
 	// group how many members the network would not add; each only when set.
 	if st.ChatID != "" {

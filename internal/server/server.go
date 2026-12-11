@@ -23,6 +23,7 @@ import (
 	"github.com/matwhiting/pllum-connect/internal/sealed"
 	"github.com/matwhiting/pllum-connect/internal/store"
 	"github.com/matwhiting/pllum-connect/internal/wire"
+	"github.com/matwhiting/pllum-connect/internal/writefail"
 )
 
 // Version is the helper's version, set at build time with
@@ -193,12 +194,60 @@ func (s *server) handleLine(l line) (stop bool) {
 		defer s.inFlight.Done()
 		result, err := s.call(h, n, params)
 		if err != nil {
+			s.recordWrite(n, req.Method, params, err)
 			s.failWith(req.ID, err)
 			return
 		}
 		s.answer(req.ID, result)
 	}()
 	return false
+}
+
+// recordWrite writes the line of a write refused while Pllum waits for its
+// answer (writefail): the write kind its method and params name, the step
+// the network marked (request for one the server refused itself), the kind
+// Pllum is told. A write that fails later, in the network's own time,
+// writes its line there. A method that is not a write writes nothing.
+func (s *server) recordWrite(n network.Network, method string, params json.RawMessage, err error) {
+	write := writeKind(method, params)
+	if write == "" {
+		return
+	}
+	if err == badRequest || err == unsupported {
+		err = writefail.At(writefail.StepRequest, err)
+	}
+	writefail.For(s.deps.Dir, n.Name()).Record(s.now(), write, err)
+}
+
+// writeKind is the write kind of a write method's request, or "".
+func writeKind(method string, params json.RawMessage) string {
+	switch method {
+	case "send":
+		var p struct {
+			To    json.RawMessage `json:"to"`
+			Group json.RawMessage `json:"group"`
+			File  string          `json:"file"`
+		}
+		_ = json.Unmarshal(params, &p)
+		switch {
+		case len(p.Group) > 0 && string(p.Group) != "null":
+			return writefail.NewGroup
+		case len(p.To) > 0 && string(p.To) != "null":
+			return writefail.NewChat
+		case p.File != "":
+			return writefail.SendFile
+		}
+		return writefail.Send
+	case "react":
+		return writefail.React
+	case "markRead":
+		return writefail.Read
+	case "markUnread":
+		return writefail.Unread
+	case "setMuted":
+		return writefail.Mute
+	}
+	return ""
 }
 
 // call runs one handler, turning a panic into internal.

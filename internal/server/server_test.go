@@ -38,6 +38,8 @@ type fakeNetwork struct {
 	onReact func(ctx context.Context)
 	onNudge func()
 	sendErr error
+	// reactErr, when set, is React's answer.
+	reactErr error
 }
 
 func (f *fakeNetwork) Name() string { return f.name }
@@ -104,7 +106,7 @@ func (f *fakeNetwork) React(ctx context.Context, chatID, messageID, emoji, trans
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reacted = []string{chatID, messageID, emoji, transactionID}
-	return nil
+	return f.reactErr
 }
 
 func (f *fakeNetwork) MarkRead(ctx context.Context, chatID, through string) error {
@@ -140,6 +142,7 @@ type harness struct {
 	t      *testing.T
 	in     *io.PipeWriter
 	lines  chan map[string]any
+	dir    string        // the data folder
 	done   chan struct{} // closed when Serve returns
 	err    error         // Serve's result, set before done closes
 	opened chan [32]byte
@@ -190,6 +193,7 @@ func startNetsDeps(t *testing.T, mk func(emit network.Emit) []network.Network,
 		opened: make(chan [32]byte, 4),
 	}
 	dir := t.TempDir()
+	h.dir = dir
 	deps := Deps{
 		Dir: dir,
 		Now: now,
