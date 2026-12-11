@@ -18,6 +18,7 @@ import (
 	"github.com/matwhiting/pllum-connect/internal/network"
 	"github.com/matwhiting/pllum-connect/internal/store"
 	"github.com/matwhiting/pllum-connect/internal/wire"
+	"github.com/matwhiting/pllum-connect/internal/writefail"
 )
 
 // Groups by number. GroupWith finds the group the store holds with exactly
@@ -159,29 +160,29 @@ func (w *WhatsApp) SendToGroup(ctx context.Context, m network.Outgoing) (string,
 		return "", "", errUnsupported
 	}
 	if m.Group == nil {
-		return "", "", errBadRequest
+		return "", "", writefail.At(writefail.StepRequest, errBadRequest)
 	}
 	g := *m.Group
 	g.Name = strings.TrimSpace(g.Name)
 	m.Group = &g
 	if m.ChatID != "" || m.To != nil || !m.Group.Valid() || !validGroupName(m.Group.Name) ||
 		m.ClientID == "" || strings.TrimSpace(m.Text) == "" || m.File != "" || m.ReplyTo != "" {
-		return "", "", errBadRequest
+		return "", "", writefail.At(writefail.StepRequest, errBadRequest)
 	}
 	ids, jids, err := w.memberSets(m.Group.Members)
 	if err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepRequest, err)
 	}
 	w.ncmu.Lock()
 	defer w.ncmu.Unlock()
 	if id, chat, done, err := w.repeatGroup(m.ClientID); err != nil || done {
-		return id, chat, err
+		return id, chat, writefail.At(writefail.StepRequest, err)
 	}
 	if err := w.writeGate(); err != nil && err != errOffline {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepGate, err)
 	}
 	if chat, ok, err := w.st.GroupWith(Name, ids); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepStore, err)
 	} else if ok {
 		m.ChatID, m.Group = chat, nil
 		id, err := w.send(ctx, m, true)
@@ -189,17 +190,17 @@ func (w *WhatsApp) SendToGroup(ctx context.Context, m network.Outgoing) (string,
 	}
 	// A new group: it goes only while connected.
 	if err := w.writeGate(); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepGate, err)
 	}
 	cli := w.client()
 	if cli == nil {
-		return "", "", errNotConnected
+		return "", "", writefail.At(writefail.StepWriter, errNotConnected)
 	}
 	members := make([]string, len(jids))
 	for i, jid := range jids {
 		target, known := w.knownOnWhatsApp(ctx, jid)
 		if !known {
-			return "", "", errNotFound // nothing asked, nothing counted
+			return "", "", writefail.At(writefail.StepLookup, errNotFound) // nothing asked, nothing counted
 		}
 		if target.Server == types.HiddenUserServer {
 			if pn := w.known(target); !pn.IsEmpty() {
@@ -209,20 +210,20 @@ func (w *WhatsApp) SendToGroup(ctx context.Context, m network.Outgoing) (string,
 		members[i] = norm(target).String()
 	}
 	if err := w.newChats.TakeGroup(); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepGate, err)
 	}
 	now := w.clock.Now()
 	id := cli.GenerateMessageID()
 	body, err := json.Marshal(sendRequest{Text: m.Text, Kind: "text", Group: &groupRequest{Members: members, Name: m.Group.Name}})
 	if err != nil {
-		return "", "", errInternal
+		return "", "", writefail.At(writefail.StepStore, errInternal)
 	}
 	if err := w.st.PutOutgoing(Name, store.Outgoing{ID: id, ChatID: newGroupPrefix + id, Kind: outMessage, Client: m.ClientID,
 		MadeMs: now.UnixMilli(), Request: body}); err != nil {
 		if id, chat, done, rerr := w.repeatGroup(m.ClientID); rerr == nil && done {
 			return id, chat, nil // another call with this key kept it first
 		}
-		return "", "", err
+		return "", "", writefail.At(writefail.StepStore, err)
 	}
 	w.smu.Lock()
 	w.ownGroups[id] = true
@@ -251,7 +252,7 @@ func (w *WhatsApp) failUnaskedGroups() {
 	}
 	for _, o := range rows {
 		if unaskedGroup(o) {
-			w.fail(o.ID, wire.NotConnected)
+			w.fail(o.ID, wire.NotConnected, writefail.StepStopped, nil)
 		}
 	}
 }
@@ -320,26 +321,26 @@ func inGroup(chat string) bool {
 //   - nobody could be added: the group stored, failed refused, held a day.
 func (w *WhatsApp) makeGroup(ctx context.Context, cli waClient, o store.Outgoing, req sendRequest) (store.Outgoing, sendRequest, error) {
 	if !w.newGroups {
-		w.fail(o.ID, wire.Unsupported)
-		return o, req, errUnsupported
+		w.failRow(o.ID, wire.Unsupported, writefail.StepRequest)
+		return o, req, writefail.At(writefail.StepRequest, errUnsupported)
 	}
 	if len(o.Message) > 0 {
 		_ = w.st.SetOutgoingState(Name, o.ID, store.OutUnknown, "")
-		return o, req, errUnclear
+		return o, req, writefail.At(writefail.StepCreate, errUnclear)
 	}
 	if !w.ownGroup(o.ID) {
 		// Kept by an earlier run and never asked (one the start could not
 		// fail): failed notConnected, its counts kept, never made later.
-		w.fail(o.ID, wire.NotConnected)
-		return o, req, errNotConnected
+		w.failRow(o.ID, wire.NotConnected, writefail.StepStopped)
+		return o, req, writefail.At(writefail.StepStopped, errNotConnected)
 	}
 	participants := make([]types.JID, 0, len(req.Group.Members))
 	ids := make([][]string, 0, len(req.Group.Members))
 	for _, s := range req.Group.Members {
 		j, err := types.ParseJID(s)
 		if err != nil || !isPerson(j) {
-			w.fail(o.ID, wire.Internal)
-			return o, req, errInternal
+			w.failRow(o.ID, wire.Internal, writefail.StepStore)
+			return o, req, writefail.At(writefail.StepStore, errInternal)
 		}
 		participants = append(participants, j)
 		ids = append(ids, w.memberIDs(j))
@@ -348,15 +349,15 @@ func (w *WhatsApp) makeGroup(ctx context.Context, cli waClient, o store.Outgoing
 	// people): this send goes into it, as an ordinary send counted nowhere.
 	// Jobs run one at a time, so an earlier one has stored its group by now.
 	if chat, ok, err := w.st.GroupWith(Name, ids); err != nil {
-		return o, req, errUnclear // nothing asked; tried again
+		return o, req, stepErr(writefail.StepStore, errUnclear, err) // nothing asked; tried again
 	} else if ok {
 		into := sendRequest{Text: req.Text, Kind: "text", ToGroup: true}
 		body, err := json.Marshal(into)
 		if err != nil {
-			return o, req, errInternal
+			return o, req, writefail.At(writefail.StepStore, errInternal)
 		}
 		if err := w.st.SetOutgoingChat(Name, o.ID, chat, body); err != nil {
-			return o, req, errUnclear // nothing asked; tried again
+			return o, req, stepErr(writefail.StepStore, errUnclear, err) // nothing asked; tried again
 		}
 		w.newChats.GiveGroup()
 		o.ChatID, o.Request = chat, body
@@ -366,17 +367,17 @@ func (w *WhatsApp) makeGroup(ctx context.Context, cli waClient, o store.Outgoing
 	// nothing, its counts given back.
 	if w.newChats.Held() {
 		w.newChats.GiveGroup()
-		w.fail(o.ID, wire.NewChatHold)
-		return o, req, &wire.Error{Kind: wire.NewChatHold}
+		w.failRow(o.ID, wire.NewChatHold, writefail.StepGate)
+		return o, req, writefail.At(writefail.StepGate, &wire.Error{Kind: wire.NewChatHold})
 	}
 	b, err := proto.Marshal(&waE2E.Message{Conversation: proto.String(req.Text)})
 	if err != nil {
-		w.fail(o.ID, wire.Internal)
-		return o, req, errInternal
+		w.failRow(o.ID, wire.Internal, writefail.StepStore)
+		return o, req, writefail.At(writefail.StepStore, errInternal)
 	}
 	// Kept before the ask: a try that finds it kept knows it was asked.
 	if err := w.st.SetOutgoingMessage(Name, o.ID, b); err != nil {
-		return o, req, errUnclear // nothing asked; tried again
+		return o, req, stepErr(writefail.StepStore, errUnclear, err) // nothing asked; tried again
 	}
 	o.Message = b
 	info, err := cli.CreateGroupOnce(ctx, req.Group.Name, participants)
@@ -390,7 +391,7 @@ func (w *WhatsApp) makeGroup(ctx context.Context, cli waClient, o store.Outgoing
 			// it is no proof here either. The group may have been made:
 			// unknown, never asked again.
 			_ = w.st.SetOutgoingState(Name, o.ID, store.OutUnknown, "")
-			return o, req, errUnclear
+			return o, req, stepErr(writefail.StepCreate, errUnclear, err)
 		}
 		// WhatsApp answered with an error: refused.
 		kind := wire.Refused
@@ -398,12 +399,12 @@ func (w *WhatsApp) makeGroup(ctx context.Context, cli waClient, o store.Outgoing
 			kind = wire.RateLimited
 		}
 		w.newChats.Hold(kind)
-		w.fail(o.ID, kind)
-		return o, req, &wire.Error{Kind: kind}
+		w.failRow(o.ID, kind, writefail.StepCreate)
+		return o, req, stepErr(writefail.StepCreate, &wire.Error{Kind: kind}, err)
 	}
 	if info == nil || info.JID.Server != types.GroupServer || info.JID.User == "" {
 		_ = w.st.SetOutgoingState(Name, o.ID, store.OutUnknown, "") // made, but not named
-		return o, req, errUnclear
+		return o, req, writefail.At(writefail.StepCreate, errUnclear)
 	}
 	group := norm(info.JID).String()
 	parts, added := w.groupParticipants(info)
@@ -411,14 +412,14 @@ func (w *WhatsApp) makeGroup(ctx context.Context, cli waClient, o store.Outgoing
 	body, err := json.Marshal(req)
 	if err != nil {
 		_ = w.st.SetOutgoingState(Name, o.ID, store.OutUnknown, "")
-		return o, req, errInternal
+		return o, req, writefail.At(writefail.StepStore, errInternal)
 	}
 	title := cmp.Or(info.Name, req.Group.Name)
 	stored := w.st.PutChat(Name, store.ChatInfo{ID: group, Kind: "group", Title: &title, Participants: parts})
 	if err := w.st.SetOutgoingChat(Name, o.ID, group, body); err != nil {
 		_ = w.st.SetOutgoingState(Name, o.ID, store.OutUnknown, "")
 		w.changed()
-		return o, req, errUnclear
+		return o, req, stepErr(writefail.StepStore, errUnclear, err)
 	}
 	o.ChatID, o.Request = group, body
 	if stored == nil {
@@ -426,8 +427,8 @@ func (w *WhatsApp) makeGroup(ctx context.Context, cli waClient, o store.Outgoing
 	}
 	if added == 0 {
 		w.newChats.Hold(wire.Refused)
-		w.fail(o.ID, wire.Refused)
-		return o, req, errRefused
+		w.failRow(o.ID, wire.Refused, writefail.StepCreate)
+		return o, req, writefail.At(writefail.StepCreate, errRefused) // nobody could be added
 	}
 	return o, req, nil
 }

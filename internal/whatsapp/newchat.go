@@ -13,6 +13,7 @@ import (
 	"github.com/matwhiting/pllum-connect/internal/network"
 	"github.com/matwhiting/pllum-connect/internal/store"
 	"github.com/matwhiting/pllum-connect/internal/wire"
+	"github.com/matwhiting/pllum-connect/internal/writefail"
 )
 
 // New chats by number. A send to a person by number goes into the
@@ -80,56 +81,56 @@ func recipientJID(to network.Recipient) (types.JID, error) {
 // first is still being checked waits for it and answers it.
 func (w *WhatsApp) SendTo(ctx context.Context, m network.Outgoing) (string, string, error) {
 	if m.To == nil || m.ChatID != "" {
-		return "", "", errBadRequest
+		return "", "", writefail.At(writefail.StepRequest, errBadRequest)
 	}
 	jid, err := recipientJID(*m.To)
 	if err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepRequest, err)
 	}
 	w.ncmu.Lock()
 	defer w.ncmu.Unlock()
 	if id, chat, done, err := w.repeatTo(m.ClientID); err != nil || done {
-		return id, chat, err
+		return id, chat, writefail.At(writefail.StepRequest, err)
 	}
 	if err := w.writeGate(); err != nil && err != errOffline {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepGate, err)
 	}
 	if m.Text == "" || m.File != "" {
-		return "", "", errBadRequest // a new chat's first message is text
+		return "", "", writefail.At(writefail.StepRequest, errBadRequest) // a new chat's first message is text
 	}
 	if chat, ok, err := w.ChatWith(ctx, *m.To); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepStore, err)
 	} else if ok {
 		m.ChatID, m.To = chat, nil
 		id, err := w.Send(ctx, m)
 		return id, chat, err
 	}
 	if jid.Server != types.DefaultUserServer {
-		return "", "", errBadRequest // a new chat starts by number
+		return "", "", writefail.At(writefail.StepRequest, errBadRequest) // a new chat starts by number
 	}
 	// A new chat: it goes only while connected, as the check needs to.
 	if err := w.writeGate(); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepGate, err)
 	}
 	cli := w.client()
 	if cli == nil {
-		return "", "", errNotConnected
+		return "", "", writefail.At(writefail.StepWriter, errNotConnected)
 	}
 	if err := w.newChats.Take(); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepGate, err)
 	}
 	now := w.clock.Now()
 	id := cli.GenerateMessageID()
 	body, err := json.Marshal(sendRequest{Text: m.Text, Kind: "text", NewChat: true})
 	if err != nil {
-		return "", "", errInternal
+		return "", "", writefail.At(writefail.StepStore, errInternal)
 	}
 	target, known := w.knownOnWhatsApp(ctx, jid)
 	if !known {
 		resp, err := cli.IsOnWhatsApp(ctx, []string{"+" + jid.User})
 		if err != nil {
 			if unclearSend(err) {
-				return "", "", errUnclear
+				return "", "", stepErr(writefail.StepLookup, errUnclear, err)
 			}
 			// WhatsApp turned the lookup down: a pushback like any other.
 			kind := wire.Refused
@@ -137,14 +138,18 @@ func (w *WhatsApp) SendTo(ctx context.Context, m network.Outgoing) (string, stri
 				kind = wire.RateLimited
 			}
 			w.newChats.Hold(kind)
-			return "", "", &wire.Error{Kind: kind}
+			return "", "", stepErr(writefail.StepLookup, &wire.Error{Kind: kind}, err)
 		}
 		if len(resp) != 1 || !resp[0].IsIn {
 			// Kept failed under the caller's key, so a repeat asks nothing.
 			if err := w.st.PutOutgoing(Name, store.Outgoing{ID: id, ChatID: jid.String(), Kind: outMessage, Client: m.ClientID,
-				State: store.OutFailed, Fail: string(wire.NotOnNetwork), MadeMs: now.UnixMilli(), Request: body}); err != nil {
-				return w.racedTo(m.ClientID, err)
+				State: store.OutFailed, Fail: string(wire.NotOnNetwork), FailStep: writefail.StepLookup, MadeMs: now.UnixMilli(),
+				Request: body}); err != nil {
+				return w.racedTo(m.ClientID, writefail.At(writefail.StepStore, err))
 			}
+			// Pllum hears an ID, and the failure only from sendStatus: the
+			// line is written here.
+			w.failures().RecordStep(now, writefail.NewChat, writefail.StepLookup, wire.NotOnNetwork, nil)
 			return id, "", nil
 		}
 		if j := norm(resp[0].JID); j.Server == types.DefaultUserServer && j.User != "" {
@@ -153,19 +158,19 @@ func (w *WhatsApp) SendTo(ctx context.Context, m network.Outgoing) (string, stri
 	}
 	chat, err := w.chatID(target)
 	if err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepStore, err)
 	}
 	if target != jid {
 		// WhatsApp's own form of the number: the typed one leads to the
 		// same chat, so it is found, not checked or counted, next time.
 		if err := w.st.Alias(Name, jid.String(), chat); err != nil {
-			return "", "", err
+			return "", "", writefail.At(writefail.StepStore, err)
 		}
 	}
 	// No chat row yet: it is stored once WhatsApp accepts this message.
 	if err := w.st.PutOutgoing(Name, store.Outgoing{ID: id, ChatID: chat, Kind: outMessage, Client: m.ClientID,
 		MadeMs: now.UnixMilli(), Request: body}); err != nil {
-		return w.racedTo(m.ClientID, err)
+		return w.racedTo(m.ClientID, writefail.At(writefail.StepStore, err))
 	}
 	w.enqueue(sendJob{id: id, madeMs: now.UnixMilli(), deadline: now.Add(sendWait)})
 	return id, "", nil
