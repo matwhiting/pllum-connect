@@ -17,6 +17,7 @@ import (
 	"github.com/matwhiting/pllum-connect/internal/network"
 	"github.com/matwhiting/pllum-connect/internal/store"
 	"github.com/matwhiting/pllum-connect/internal/wire"
+	"github.com/matwhiting/pllum-connect/internal/writefail"
 )
 
 // New groups. A send to several people (SendToGroup) goes into the group
@@ -147,11 +148,11 @@ func (m *Messenger) WithNewGroups() *Messenger {
 // it was a new group that never reached Meta.
 func (m *Messenger) SendToGroup(ctx context.Context, o network.Outgoing) (string, string, error) {
 	if !m.newGroups || m.newChats == nil {
-		return "", "", errUnsupported
+		return "", "", writefail.At(writefail.StepRequest, errUnsupported)
 	}
 	if o.Group == nil || o.ChatID != "" || o.To != nil || !o.Group.Valid() || o.Group.Name != "" ||
 		o.ClientID == "" || strings.TrimSpace(o.Text) == "" || o.File != "" || o.ReplyTo != "" {
-		return "", "", errBadRequest
+		return "", "", writefail.At(writefail.StepRequest, errBadRequest)
 	}
 	_, self := m.self()
 	members := make([]string, len(o.Group.Members))
@@ -159,10 +160,10 @@ func (m *Messenger) SendToGroup(ctx context.Context, o network.Outgoing) (string
 	for i, r := range o.Group.Members {
 		fbid, err := personFBID(r)
 		if err != nil {
-			return "", "", err
+			return "", "", writefail.At(writefail.StepRequest, err)
 		}
 		if fbid == self {
-			return "", "", errBadRequest
+			return "", "", writefail.At(writefail.StepRequest, errBadRequest)
 		}
 		members[i] = keyID(fbid)
 		ids[i] = []string{members[i]}
@@ -170,13 +171,13 @@ func (m *Messenger) SendToGroup(ctx context.Context, o network.Outgoing) (string
 	m.ncmu.Lock()
 	defer m.ncmu.Unlock()
 	if id, chat, done, err := m.repeatGroup(o.ClientID, members); err != nil || done {
-		return id, chat, err
+		return id, chat, writefail.At(writefail.StepRequest, err)
 	}
 	if err := m.writeGate(); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepGate, err)
 	}
 	if chat, ok, err := m.st.GroupWith(Name, ids); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepStore, err)
 	} else if ok {
 		o.ChatID, o.Group = chat, nil
 		id, err := m.send(ctx, o, true)
@@ -185,16 +186,16 @@ func (m *Messenger) SendToGroup(ctx context.Context, o network.Outgoing) (string
 	// A new group: every member a person a listing named.
 	for _, id := range members {
 		if _, ok := m.st.KnownParticipant(Name, id); !ok {
-			return "", "", errNotFound // nothing asked, nothing counted
+			return "", "", writefail.At(writefail.StepLookup, errNotFound) // nothing asked, nothing counted
 		}
 	}
 	if err := m.newChats.TakeGroup(); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepGate, err)
 	}
 	otid := otidFor(o.ClientID)
 	if _, taken, err := m.st.Outgoing(Name, otidPrefix+itoa(otid)); err != nil {
 		m.newChats.GiveGroup()
-		return "", "", err
+		return "", "", writefail.At(writefail.StepStore, err)
 	} else if taken {
 		otid = methods.GenerateEpochID() // the key's number is a done send's
 	}
@@ -211,7 +212,7 @@ func (m *Messenger) SendToGroup(ctx context.Context, o network.Outgoing) (string
 		Group: &groupRequest{Members: members, ThreadID: itoa(thread), OTID: itoa(groupOTID)}})
 	if err != nil {
 		m.newChats.GiveGroup()
-		return "", "", errInternal
+		return "", "", writefail.At(writefail.StepStore, errInternal)
 	}
 	id := otidPrefix + itoa(otid)
 	if err := m.st.PutOutgoing(Name, store.Outgoing{ID: id, ChatID: newGroupPrefix + itoa(otid), Kind: outMessage,
@@ -220,7 +221,7 @@ func (m *Messenger) SendToGroup(ctx context.Context, o network.Outgoing) (string
 		if rid, chat, done, rerr := m.repeatGroup(o.ClientID, members); rerr == nil && done {
 			return rid, chat, nil // another call with this key kept it first
 		}
-		return "", "", err
+		return "", "", writefail.At(writefail.StepStore, err)
 	}
 	m.sends.outbox.Enqueue(id)
 	return id, "", nil
@@ -290,11 +291,11 @@ func (m *Messenger) cutOffGroup(o store.Outgoing) bool {
 	p := progressOf(o)
 	switch {
 	case !p.GroupAsked:
-		_ = m.st.SetOutgoingState(Name, o.ID, store.OutFailed, string(wire.NotConnected))
+		m.fail(o.ID, wire.NotConnected, writefail.StepStopped, nil)
 	case strings.HasPrefix(o.ChatID, newGroupPrefix) || p.Asking:
 		_ = m.st.SetOutgoingState(Name, o.ID, store.OutUnknown, "")
 	default:
-		_ = m.st.SetOutgoingState(Name, o.ID, store.OutFailed, string(wire.NotConnected))
+		m.fail(o.ID, wire.NotConnected, writefail.StepStopped, nil)
 	}
 	return true
 }
@@ -318,7 +319,7 @@ var errNotMarked = errors.New("messenger: a new group's ask could not be kept")
 func (m *Messenger) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 	gr := req.Group
 	if !m.newGroups || m.newChats == nil {
-		m.fail(id, wire.Unsupported)
+		m.fail(id, wire.Unsupported, writefail.StepRequest, nil)
 		return
 	}
 	if progressOf(o).GroupAsked {
@@ -336,7 +337,7 @@ func (m *Messenger) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 		SendPayload: socket.CreateGroupPayload{ThreadID: thread, OTID: gr.OTID, Source: groupSource, SendType: groupSendType}}
 	if len(fbids) != len(gr.Members) || terr != nil || !newGroupTask(task) || strings.TrimSpace(req.Text) == "" || req.OTID == "" {
 		m.newChats.GiveGroup()
-		m.fail(id, wire.Internal)
+		m.fail(id, wire.Internal, writefail.StepStore, nil)
 		return
 	}
 	ids := make([][]string, len(gr.Members))
@@ -348,13 +349,13 @@ func (m *Messenger) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 	// Sends go one at a time, so an earlier job has stored its group by now.
 	if chat, ok, err := m.st.GroupWith(Name, ids); err != nil {
 		m.newChats.GiveGroup()
-		m.fail(id, wire.Internal) // nothing asked
+		m.fail(id, wire.Internal, writefail.StepStore, err) // nothing asked
 		return
 	} else if ok {
 		body, err := json.Marshal(sendRequest{Text: req.Text, Kind: "text", OTID: req.OTID, ToGroup: true})
 		if err != nil || m.st.SetOutgoingChat(Name, id, chat, body) != nil {
 			m.newChats.GiveGroup()
-			m.fail(id, wire.Internal) // nothing asked
+			m.fail(id, wire.Internal, writefail.StepStore, err) // nothing asked
 			return
 		}
 		m.newChats.GiveGroup()
@@ -366,13 +367,13 @@ func (m *Messenger) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 	// nothing.
 	if m.newChats.Held() {
 		m.newChats.GiveGroup()
-		m.fail(id, wire.NewChatHold)
+		m.fail(id, wire.NewChatHold, writefail.StepGate, nil)
 		return
 	}
 	gen, w := m.writer()
 	if w == nil {
 		m.newChats.GiveGroup()
-		m.fail(id, wire.NotConnected) // never asked
+		m.fail(id, wire.NotConnected, writefail.StepWriter, nil) // never asked
 		return
 	}
 	ctx, cancel := m.writeCtx()
@@ -405,7 +406,7 @@ func (m *Messenger) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 			kind = wire.Internal
 		}
 		m.newChats.GiveGroup()
-		m.fail(id, kind)
+		m.fail(id, kind, writefail.StepCreate, err)
 		return
 	case neverLeft(raw):
 		// Provably not a byte of it left (no socket open): as never asked,
@@ -414,12 +415,12 @@ func (m *Messenger) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 		if m.keepProgress(id, sendProgress{}) == nil {
 			m.newChats.GiveGroup()
 		}
-		m.fail(id, wire.Offline)
+		m.fail(id, wire.Offline, writefail.StepCreate, err)
 		return
 	case pushback(raw):
 		// Meta pushed back: queuePushedBack has held both Meta networks'
 		// new chats, groups, searches and queues.
-		m.fail(id, wire.Refused)
+		m.fail(id, wire.Refused, writefail.StepCreate, err)
 		return
 	default:
 		// It may have reached Meta (a timeout, a cut stream, an answer that
@@ -433,7 +434,7 @@ func (m *Messenger) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 	m.skippedFollowUps(resp.LSIssueNewTask)
 	if len(resp.LSIssueNewError) > 0 {
 		m.holdBothMeta()
-		m.fail(id, wire.Refused)
+		m.fail(id, wire.Refused, writefail.StepCreate, issueError(resp))
 		return
 	}
 	group, ok := groupMade(resp, thread)
@@ -447,7 +448,7 @@ func (m *Messenger) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 		// Meta named a thread the store holds as another chat (a one-to-one,
 		// a group with someone else in it): never sent into.
 		m.holdBothMeta()
-		m.fail(id, wire.Refused)
+		m.fail(id, wire.Refused, writefail.StepCreate, nil)
 		return
 	}
 	m.storeNewGroup(chat, gr.Members)
@@ -456,7 +457,7 @@ func (m *Messenger) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 		// The group is made and stored (groupWith finds it); the send can't
 		// be kept on it, and nothing of it was sent: failed, and a send into
 		// the group is the way to try again.
-		m.fail(id, wire.Internal)
+		m.fail(id, wire.Internal, writefail.StepStore, err)
 		m.changed()
 		return
 	}
@@ -470,12 +471,12 @@ func (m *Messenger) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 func (m *Messenger) firstGroupMessage(id string, gen int, w msgrWriter, chat string, thread int64, req sendRequest) {
 	o, ok, err := m.st.Outgoing(Name, id)
 	if err != nil || !ok {
-		m.fail(id, wire.Internal)
+		m.fail(id, wire.Internal, writefail.StepStore, err)
 		return
 	}
 	otid, err := strconv.ParseInt(req.OTID, 10, 64)
 	if err != nil {
-		m.fail(id, wire.Internal)
+		m.fail(id, wire.Internal, writefail.StepStore, err)
 		return
 	}
 	s := &sender{m: m, gen: gen, w: w, o: o, req: req, p: progressOf(o), thread: thread}
@@ -490,18 +491,18 @@ func (m *Messenger) firstGroupMessage(id string, gen int, w msgrWriter, chat str
 			m.storeSent(chat, lineID, "text", req.Text, "", nil, m.sentAt(lineID))
 			m.settle(id, lineID)
 			m.changed()
-		case refused:
+		case refused != nil:
 			m.holdBothMeta()
-			m.fail(id, wire.Refused)
+			m.fail(id, wire.Refused, writefail.StepSend, refused)
 		default:
 			m.forget(id) // taken, its line not named: unknown; its echo settles it
 		}
 	case !ran:
-		m.fail(id, wire.KindOf(err)) // never asked; the group stays
+		m.fail(id, wire.KindOf(err), writefail.StepSend, err) // never asked; the group stays
 	case errors.Is(raw, errNotAsked):
-		m.fail(id, wire.Internal) // its "being asked" not kept: never asked
+		m.fail(id, wire.Internal, writefail.StepStore, nil) // its "being asked" not kept: never asked
 	case neverLeft(raw):
-		m.fail(id, wire.Offline) // provably never left: nothing held; the group stays
+		m.fail(id, wire.Offline, writefail.StepSend, err) // provably never left: nothing held; the group stays
 	case unsure(raw):
 		m.forget(id) // it may have reached Meta: never asked again
 	default:
@@ -510,7 +511,7 @@ func (m *Messenger) firstGroupMessage(id string, gen int, w msgrWriter, chat str
 		if !pushback(raw) {
 			m.holdBothMeta()
 		}
-		m.fail(id, wire.Refused)
+		m.fail(id, wire.Refused, writefail.StepSend, err)
 	}
 }
 

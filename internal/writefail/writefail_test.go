@@ -143,6 +143,7 @@ func TestCauseNamesTypesCodesAndSentinelsOnly(t *testing.T) {
 		{"plain", leaky{}, []string{"writefail.leaky"}, nil},
 		{"string error", errors.New(leakyText()), []string{"*errors.errorString"}, nil},
 		{"status method", statusOnly(502), []string{"writefail.statusOnly status 502"}, nil},
+		{"code method", codeOnly(1545003), []string{"writefail.codeOnly code 1545003"}, []string{"1545003"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -164,6 +165,11 @@ type statusOnly int
 
 func (s statusOnly) Error() string   { return "status " + inventedID }
 func (s statusOnly) HTTPStatus() int { return int(s) }
+
+type codeOnly int64
+
+func (c codeOnly) Error() string   { return "code " + inventedID }
+func (c codeOnly) FailCode() int64 { return int64(c) }
 
 // An ID in a message never reaches the line, even when it sits where a
 // code would: only the typed field's number is printed.

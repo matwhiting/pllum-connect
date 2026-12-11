@@ -12,6 +12,8 @@ import (
 	"syscall"
 
 	"go.mau.fi/mautrix-linkedin/pkg/linkedingo"
+	"go.mau.fi/mautrix-meta/pkg/messagix"
+	"go.mau.fi/mautrix-meta/pkg/messagix/dgw"
 	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 	"go.mau.fi/whatsmeow"
@@ -146,6 +148,10 @@ func typeName(err error) string {
 // statuser is an error that holds an HTTP status (meta.StatusError).
 type statuser interface{ HTTPStatus() int }
 
+// coder is a network's own error type holding a code the network answered
+// with in a typed field (Messenger's error rows).
+type coder interface{ FailCode() int64 }
+
 // fields are the numbers err's own type holds.
 func fields(err error) []string {
 	var out []string
@@ -194,6 +200,9 @@ func fields(err error) []string {
 	}
 	if s, ok := err.(statuser); ok {
 		code("status", s.HTTPStatus())
+	}
+	if c, ok := err.(coder); ok {
+		code("code", int(c.FailCode()))
 	}
 	if ne, ok := err.(net.Error); ok && ne.Timeout() {
 		out = append(out, "timeout")
@@ -253,6 +262,17 @@ var sentinels = []sentinel{
 	{httpclient.ErrTooManyRedirects, "messagix.ErrTooManyRedirects"},
 	{httpclient.ErrUserIDIsZero, "messagix.ErrUserIDIsZero"},
 	{httpclient.ErrVersionIDNotFound, "messagix.ErrVersionIDNotFound"},
+	{dgw.ErrSocketNotOpen, "dgw.ErrSocketNotOpen"},
+	{dgw.ErrSocketAlreadyOpen, "dgw.ErrSocketAlreadyOpen"},
+	{dgw.ErrDial, "dgw.ErrDial"},
+	{dgw.ErrPongTimeout, "dgw.ErrPongTimeout"},
+	{dgw.ErrUnauthorized, "dgw.ErrUnauthorized"},
+	{dgw.ErrAckTimeout, "dgw.ErrAckTimeout"},
+	{dgw.ErrClosedBeforeTimeout, "dgw.ErrClosedBeforeTimeout"},
+	{dgw.ErrAlreadyClosed, "dgw.ErrAlreadyClosed"},
+	{dgw.ErrReceiveTimeout, "dgw.ErrReceiveTimeout"},
+	{messagix.ErrFatalSocketSyncError, "messagix.ErrFatalSocketSyncError"},
+	{messagix.ErrCachedStateTooOld, "messagix.ErrCachedStateTooOld"},
 	{types.ErrPleaseLogIn, "types.ErrPleaseLogIn"},
 	{types.ErrPleaseReloadPage, "types.ErrPleaseReloadPage"},
 	{types.ErrContentUnavailable, "types.ErrContentUnavailable"},
