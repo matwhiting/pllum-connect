@@ -17,6 +17,7 @@ import (
 	"go.mau.fi/util/random"
 
 	"github.com/matwhiting/pllum-connect/internal/wire"
+	"github.com/matwhiting/pllum-connect/internal/writefail"
 )
 
 // A file sent to Meta (Instagram's or Messenger's unencrypted chats) is
@@ -98,7 +99,7 @@ func UploadOnce(ctx context.Context, r OnceRequester, url string, headers http.H
 		case types.ErrPleaseLogIn.ErrorCode:
 			return nil, httpclient.ErrTokenInvalidated
 		}
-		return nil, errRefused
+		return nil, writefail.Caused(errRefused, &resp.ErrorResponse) // Meta's code, for the failure line alone
 	}
 	if strings.Contains(resp.Redirect, "/consent/") {
 		return nil, httpclient.ErrConsentRequired
