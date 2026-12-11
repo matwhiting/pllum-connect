@@ -197,7 +197,7 @@ func (l *LinkedIn) SendToGroup(ctx context.Context, m network.Outgoing) (string,
 func (l *LinkedIn) repeatGroup(client string, ids []string) (id, chat string, done bool, err error) {
 	o, ok, err := l.st.OutgoingClient(Name, client)
 	if err != nil || !ok {
-		return "", "", false, err
+		return "", "", false, writefail.At(writefail.StepStore, err) // nil when it is only not kept
 	}
 	var req sendRequest
 	if o.Kind != outMessage || json.Unmarshal(o.Request, &req) != nil || len(req.Members) == 0 {

@@ -185,7 +185,7 @@ func (g *Instagram) repeatTo(client, igid string) (id, chat string, done bool, e
 	}
 	o, ok, err := g.st.OutgoingClient(Name, client)
 	if err != nil || !ok {
-		return "", "", false, err
+		return "", "", false, writefail.At(writefail.StepStore, err) // nil when it is only not kept
 	}
 	var req sendRequest
 	if o.Kind != outMessage || json.Unmarshal(o.Request, &req) != nil {

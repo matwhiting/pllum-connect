@@ -234,7 +234,7 @@ func (m *Messenger) SendToGroup(ctx context.Context, o network.Outgoing) (string
 func (m *Messenger) repeatGroup(client string, members []string) (id, chat string, done bool, err error) {
 	o, ok, err := m.st.OutgoingClient(Name, client)
 	if err != nil || !ok {
-		return "", "", false, err
+		return "", "", false, writefail.At(writefail.StepStore, err) // nil when it is only not kept
 	}
 	var req sendRequest
 	if o.Kind != outMessage || json.Unmarshal(o.Request, &req) != nil || (req.Group == nil && !req.ToGroup) {

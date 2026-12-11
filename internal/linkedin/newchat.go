@@ -154,7 +154,7 @@ func (l *LinkedIn) repeatTo(client, person string) (id, chat string, done bool, 
 	}
 	o, ok, err := l.st.OutgoingClient(Name, client)
 	if err != nil || !ok {
-		return "", "", false, err
+		return "", "", false, writefail.At(writefail.StepStore, err) // nil when it is only not kept
 	}
 	var req sendRequest
 	if o.Kind != outMessage || json.Unmarshal(o.Request, &req) != nil {

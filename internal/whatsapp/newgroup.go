@@ -272,7 +272,7 @@ func (w *WhatsApp) ownGroup(id string) bool {
 func (w *WhatsApp) repeatGroup(client string) (id, chat string, done bool, err error) {
 	o, ok, err := w.st.OutgoingClient(Name, client)
 	if err != nil || !ok {
-		return "", "", false, err
+		return "", "", false, writefail.At(writefail.StepStore, err) // nil when it is only not kept
 	}
 	var req sendRequest
 	_ = json.Unmarshal(o.Request, &req)

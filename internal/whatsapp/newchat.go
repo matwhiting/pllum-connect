@@ -194,7 +194,7 @@ func (w *WhatsApp) repeatTo(client string) (id, chat string, done bool, err erro
 	}
 	o, ok, err := w.st.OutgoingClient(Name, client)
 	if err != nil || !ok {
-		return "", "", false, err
+		return "", "", false, writefail.At(writefail.StepStore, err) // nil when it is only not kept
 	}
 	if o.Kind != outMessage {
 		return "", "", false, errBadRequest

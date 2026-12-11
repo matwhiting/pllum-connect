@@ -204,7 +204,7 @@ func (g *Instagram) SendToGroup(ctx context.Context, m network.Outgoing) (string
 func (g *Instagram) repeatGroup(client string, igids []string) (id, chat string, done bool, err error) {
 	o, ok, err := g.st.OutgoingClient(Name, client)
 	if err != nil || !ok {
-		return "", "", false, err
+		return "", "", false, writefail.At(writefail.StepStore, err) // nil when it is only not kept
 	}
 	var req sendRequest
 	if o.Kind != outMessage || json.Unmarshal(o.Request, &req) != nil || (req.Group == nil && !req.ToGroup) {

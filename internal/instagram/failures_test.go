@@ -169,3 +169,22 @@ func TestASendThatMayHaveGoneWritesItsLine(t *testing.T) {
 	}
 	testkit.AssertClean(t, lines[0])
 }
+
+// A new chat's key already kept says why it can't be answered: under
+// another person, Pllum's request; the store not answering, the store.
+func TestARepeatedKeyNamesItsStep(t *testing.T) {
+	h := newChatHarness(t, withNewChats)
+	if _, _, err := h.sendTo(bobIG, "invented hello", "client-invented-1"); err != nil {
+		t.Fatalf("SendTo: %v", err)
+	}
+	_, _, err := h.sendTo(aliceIG, "invented hello", "client-invented-1")
+	if writefail.StepOf(err) != writefail.StepRequest || wire.KindOf(err) != wire.BadRequest {
+		t.Fatalf("the key under another person = %v at %q", err, writefail.StepOf(err))
+	}
+	h.g.Stop()
+	h.st.Close()
+	_, _, err = h.g.SendTo(context.Background(), network.Outgoing{To: &network.Recipient{UserID: bobIG}, Text: "invented", ClientID: "client-invented-2"})
+	if writefail.StepOf(err) != writefail.StepStore {
+		t.Fatalf("a store that can't answer = %v at %q", err, writefail.StepOf(err))
+	}
+}
