@@ -51,7 +51,7 @@ const (
 	StepCreate  = "create"  // the new chat or group could not be made
 	StepUpload  = "upload"  // the file's upload
 	StepSend    = "send"    // the write's own request
-	StepConfirm = "confirm" // a second request the write needs (a read receipt's validation, a group's first message)
+	StepConfirm = "confirm" // a second request the write needs after its own (Instagram's read receipt validation)
 	StepStopped = "stopped" // the helper stopped (or was stopped) before or while it went
 	StepOther   = "other"   // no step was marked
 )
@@ -94,12 +94,13 @@ func At(step string, err error) error {
 
 // Caused is err, carrying cause, the error that made it (a library's error
 // the network turned into a kind), for the line only: nothing else sees
-// it. A nil err is nil; a nil cause is err as it is.
+// it. A cause that carries one of its own gives that one. A nil err is
+// nil; a nil cause is err as it is.
 func Caused(err, cause error) error {
 	if err == nil || cause == nil {
 		return err
 	}
-	return &Error{err: err, cause: cause}
+	return &Error{err: err, cause: CauseOf(cause)}
 }
 
 // StepOf is the step err is marked with, or "".

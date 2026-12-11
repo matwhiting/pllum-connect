@@ -13,6 +13,7 @@ import (
 	"github.com/matwhiting/pllum-connect/internal/network"
 	"github.com/matwhiting/pllum-connect/internal/store"
 	"github.com/matwhiting/pllum-connect/internal/wire"
+	"github.com/matwhiting/pllum-connect/internal/writefail"
 )
 
 // Groups. GroupWith finds the group the store holds with exactly these
@@ -118,15 +119,15 @@ func (g *Instagram) memberIDs(members []network.Recipient) ([][]string, error) {
 // it was a new group that never reached Meta.
 func (g *Instagram) SendToGroup(ctx context.Context, m network.Outgoing) (string, string, error) {
 	if !g.newGroups || g.newChats == nil {
-		return "", "", errUnsupported
+		return "", "", writefail.At(writefail.StepRequest, errUnsupported)
 	}
 	if m.Group == nil || m.ChatID != "" || m.To != nil || !m.Group.Valid() || m.Group.Name != "" ||
 		m.ClientID == "" || strings.TrimSpace(m.Text) == "" || m.File != "" || m.ReplyTo != "" {
-		return "", "", errBadRequest
+		return "", "", writefail.At(writefail.StepRequest, errBadRequest)
 	}
 	ids, err := g.memberIDs(m.Group.Members)
 	if err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepRequest, err)
 	}
 	igids := make([]string, len(ids))
 	for i, id := range ids {
@@ -135,13 +136,13 @@ func (g *Instagram) SendToGroup(ctx context.Context, m network.Outgoing) (string
 	g.ncmu.Lock()
 	defer g.ncmu.Unlock()
 	if id, chat, done, err := g.repeatGroup(m.ClientID, igids); err != nil || done {
-		return id, chat, err
+		return id, chat, writefail.At(writefail.StepRequest, err)
 	}
 	if err := g.writeGate(); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepGate, err)
 	}
 	if chat, ok, err := g.st.GroupWith(Name, ids); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepStore, err)
 	} else if ok {
 		m.ChatID, m.Group = chat, nil
 		id, err := g.send(ctx, m, true)
@@ -153,23 +154,23 @@ func (g *Instagram) SendToGroup(ctx context.Context, m network.Outgoing) (string
 	for i, igid := range igids {
 		fbid, ok, err := g.fbidOf(igid)
 		if err != nil {
-			return "", "", err
+			return "", "", writefail.At(writefail.StepStore, err)
 		}
 		if !ok {
-			return "", "", errNotFound // nothing asked, nothing counted
+			return "", "", writefail.At(writefail.StepLookup, errNotFound) // nothing asked, nothing counted
 		}
 		if fbid == viewer {
-			return "", "", errBadRequest
+			return "", "", writefail.At(writefail.StepRequest, errBadRequest)
 		}
 		fbids[i] = itoa(fbid)
 	}
 	if err := g.newChats.TakeGroup(); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepGate, err)
 	}
 	otid := otidFor(m.ClientID)
 	if _, taken, err := g.st.Outgoing(Name, otidPrefix+itoa(otid)); err != nil {
 		g.newChats.GiveGroup()
-		return "", "", err
+		return "", "", writefail.At(writefail.StepStore, err)
 	} else if taken {
 		otid = methods.GenerateEpochID() // the key's number is a done send's
 	}
@@ -181,7 +182,7 @@ func (g *Instagram) SendToGroup(ctx context.Context, m network.Outgoing) (string
 		Group: &groupRequest{Members: igids, FBIDs: fbids, OTID: itoa(groupOTID)}})
 	if err != nil {
 		g.newChats.GiveGroup()
-		return "", "", errInternal
+		return "", "", writefail.At(writefail.StepStore, errInternal)
 	}
 	id := otidPrefix + itoa(otid)
 	if err := g.st.PutOutgoing(Name, store.Outgoing{ID: id, ChatID: newGroupPrefix + itoa(otid), Kind: outMessage,
@@ -190,7 +191,7 @@ func (g *Instagram) SendToGroup(ctx context.Context, m network.Outgoing) (string
 		if rid, chat, done, rerr := g.repeatGroup(m.ClientID, igids); rerr == nil && done {
 			return rid, chat, nil // another call with this key kept it first
 		}
-		return "", "", err
+		return "", "", writefail.At(writefail.StepStore, err)
 	}
 	g.outbox.Enqueue(id)
 	return id, "", nil
@@ -261,7 +262,7 @@ func neverAskedGroup(o store.Outgoing) bool {
 func (g *Instagram) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 	gr := req.Group
 	if !g.newGroups || g.newChats == nil {
-		g.fail(id, wire.Unsupported)
+		g.fail(id, wire.Unsupported, writefail.StepRequest, nil)
 		return
 	}
 	if progressOf(o).GroupAsked {
@@ -279,7 +280,7 @@ func (g *Instagram) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 	}
 	if len(gr.Members) < 2 || len(fbids) != len(gr.Members) || req.Text == "" || gr.OTID == "" {
 		g.newChats.GiveGroup()
-		g.fail(id, wire.Internal)
+		g.fail(id, wire.Internal, writefail.StepStore, nil)
 		return
 	}
 	ids := make([][]string, len(gr.Members))
@@ -291,13 +292,13 @@ func (g *Instagram) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 	// Jobs run one at a time, so an earlier one has stored its group by now.
 	if chat, ok, err := g.st.GroupWith(Name, ids); err != nil {
 		g.newChats.GiveGroup()
-		g.fail(id, wire.Internal) // nothing asked
+		g.fail(id, wire.Internal, writefail.StepStore, err) // nothing asked
 		return
 	} else if ok {
 		body, err := json.Marshal(sendRequest{Text: req.Text, Kind: "text", OTID: req.OTID, ToGroup: true})
 		if err != nil || g.st.SetOutgoingChat(Name, id, chat, body) != nil {
 			g.newChats.GiveGroup()
-			g.fail(id, wire.Internal) // nothing asked
+			g.fail(id, wire.Internal, writefail.StepStore, err) // nothing asked
 			return
 		}
 		g.newChats.GiveGroup()
@@ -308,7 +309,7 @@ func (g *Instagram) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 	// Meta pushed back on either Meta network): asked nothing.
 	if g.newChats.Held() {
 		g.newChats.GiveGroup()
-		g.fail(id, wire.NewChatHold)
+		g.fail(id, wire.NewChatHold, writefail.StepGate, nil)
 		return
 	}
 	ctx, cancel := g.writeCtx()
@@ -316,13 +317,13 @@ func (g *Instagram) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 	gen, cli, w := g.writer()
 	if w == nil {
 		g.newChats.GiveGroup()
-		g.fail(id, wire.NotConnected) // never asked
+		g.fail(id, wire.NotConnected, writefail.StepWriter, nil) // never asked
 		return
 	}
 	// Kept before the ask: a try that finds it kept knows it was asked.
 	if !g.markGroupAsked(id, true) {
 		g.newChats.GiveGroup()
-		g.fail(id, wire.Internal) // never asked
+		g.fail(id, wire.Internal, writefail.StepStore, nil) // never asked
 		return
 	}
 	// The hold is read again once its turn in the pace has come, right
@@ -353,7 +354,7 @@ func (g *Instagram) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 		if g.markGroupAsked(id, false) {
 			g.newChats.GiveGroup()
 		}
-		g.fail(id, kind)
+		g.fail(id, kind, writefail.StepCreate, err)
 		return
 	case unsure(raw):
 		// It may have reached Meta: never asked again.
@@ -365,7 +366,7 @@ func (g *Instagram) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 		if !pushback(raw) {
 			g.newChats.Hold(wire.Refused)
 		}
-		g.fail(id, wire.Refused)
+		g.fail(id, wire.Refused, writefail.StepCreate, err)
 		return
 	}
 	chat, ok := groupChatOf(resp)
@@ -379,7 +380,7 @@ func (g *Instagram) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 		// one-to-one, a group with someone else in it): never sent into,
 		// and new chats and groups wait a day.
 		g.newChats.Hold(wire.Refused)
-		g.fail(id, wire.Refused)
+		g.fail(id, wire.Refused, writefail.StepCreate, nil)
 		return
 	}
 	g.storeNewGroup(chat, gr.Members)
@@ -388,7 +389,7 @@ func (g *Instagram) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 		// The group is made and stored (groupWith finds it); the send can't
 		// be kept on it, and nothing of it was sent: failed, and a send
 		// into the group is the way to try again.
-		g.fail(id, wire.Internal)
+		g.fail(id, wire.Internal, writefail.StepStore, err)
 		g.changed()
 		return
 	}
@@ -409,7 +410,7 @@ func (g *Instagram) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 		// Its connection was never made (the send mutation is asked once):
 		// as for the create, failed offline and nothing held. The group
 		// stays.
-		g.fail(id, wire.Offline)
+		g.fail(id, wire.Offline, writefail.StepSend, err)
 		return
 	default:
 		// The group stays (sendStatus names it); trying again is a send
@@ -418,7 +419,7 @@ func (g *Instagram) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 		if ran && !pushback(raw) {
 			g.newChats.Hold(wire.Refused)
 		}
-		g.fail(id, wire.Refused)
+		g.fail(id, wire.Refused, writefail.StepSend, err)
 		return
 	}
 	lineID := g.storeSent(chat, msg, req.Text, "text", "", nil)

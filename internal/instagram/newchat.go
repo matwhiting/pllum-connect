@@ -14,6 +14,7 @@ import (
 	"github.com/matwhiting/pllum-connect/internal/network"
 	"github.com/matwhiting/pllum-connect/internal/store"
 	"github.com/matwhiting/pllum-connect/internal/wire"
+	"github.com/matwhiting/pllum-connect/internal/writefail"
 )
 
 // New chats: a one-to-one started with his first message, only with
@@ -107,35 +108,35 @@ func (g *Instagram) fbidOf(igid string) (int64, bool, error) {
 // the store holds the chat, else "".
 func (g *Instagram) SendTo(ctx context.Context, m network.Outgoing) (string, string, error) {
 	if g.newChats == nil {
-		return "", "", errUnsupported
+		return "", "", writefail.At(writefail.StepRequest, errUnsupported)
 	}
 	if m.To == nil || m.ChatID != "" || m.To.UserID == "" || m.To.Phone != "" {
-		return "", "", errBadRequest
+		return "", "", writefail.At(writefail.StepRequest, errBadRequest)
 	}
 	igid := m.To.UserID
 	g.ncmu.Lock()
 	defer g.ncmu.Unlock()
 	if id, chat, done, err := g.repeatTo(m.ClientID, igid); err != nil || done {
-		return id, chat, err
+		return id, chat, writefail.At(writefail.StepRequest, err)
 	}
 	if err := g.writeGate(); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepGate, err)
 	}
 	if m.Text == "" || m.File != "" || m.ReplyTo != "" {
-		return "", "", errBadRequest // a new chat's first message is text
+		return "", "", writefail.At(writefail.StepRequest, errBadRequest) // a new chat's first message is text
 	}
 	fbid, ok, err := g.fbidOf(igid)
 	if err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepStore, err)
 	}
 	if !ok {
-		return "", "", errNotFound
+		return "", "", writefail.At(writefail.StepLookup, errNotFound)
 	}
 	if fbid == g.viewer() {
-		return "", "", errBadRequest
+		return "", "", writefail.At(writefail.StepRequest, errBadRequest)
 	}
 	if chat, ok, err := g.heldOneToOne(fbid); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepStore, err)
 	} else if ok {
 		m.ChatID, m.To = chat, nil
 		id, err := g.Send(ctx, m)
@@ -143,23 +144,23 @@ func (g *Instagram) SendTo(ctx context.Context, m network.Outgoing) (string, str
 	}
 	if m.ClientID != "" {
 		if _, used, err := g.st.OutgoingClient(Name, m.ClientID); err != nil {
-			return "", "", err
+			return "", "", writefail.At(writefail.StepStore, err)
 		} else if used {
-			return "", "", errBadRequest // the key names an ordinary send elsewhere
+			return "", "", writefail.At(writefail.StepRequest, errBadRequest) // the key names an ordinary send elsewhere
 		}
 	}
 	if err := g.newChats.Take(); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepGate, err)
 	}
 	otid := otidFor(m.ClientID)
 	if _, taken, err := g.st.Outgoing(Name, otidPrefix+itoa(otid)); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepStore, err)
 	} else if taken {
 		otid = methods.GenerateEpochID() // the key's number is a done send's
 	}
 	body, err := json.Marshal(sendRequest{Text: m.Text, Kind: "text", OTID: itoa(otid), NewChat: true, Person: igid})
 	if err != nil {
-		return "", "", errInternal
+		return "", "", writefail.At(writefail.StepStore, errInternal)
 	}
 	id := otidPrefix + itoa(otid)
 	// No chat row yet: it is stored once Meta takes this message.
@@ -168,7 +169,7 @@ func (g *Instagram) SendTo(ctx context.Context, m network.Outgoing) (string, str
 		if rid, chat, done, rerr := g.repeatTo(m.ClientID, igid); rerr == nil && done {
 			return rid, chat, nil // another call with this key kept it first
 		}
-		return "", "", err
+		return "", "", writefail.At(writefail.StepStore, err)
 	}
 	g.outbox.Enqueue(id)
 	return id, "", nil
@@ -213,14 +214,14 @@ func (g *Instagram) repeatTo(client, igid string) (id, chat string, done bool, e
 func (g *Instagram) deliverNew(id string, o store.Outgoing, req sendRequest) {
 	fbid, err := strconv.ParseInt(o.ChatID, 10, 64)
 	if err != nil || fbid <= 0 || req.Text == "" {
-		g.fail(id, wire.Internal)
+		g.fail(id, wire.Internal, writefail.StepStore, nil)
 		return
 	}
 	ctx, cancel := g.writeCtx()
 	defer cancel()
 	gen, cli, w := g.writer()
 	if w == nil {
-		g.fail(id, wire.Refused) // never asked
+		g.fail(id, wire.Refused, writefail.StepWriter, nil) // never asked
 		return
 	}
 	var ids *instameow.ThreadIGIDs
@@ -235,7 +236,7 @@ func (g *Instagram) deliverNew(id string, o store.Outgoing, req sendRequest) {
 		if err == nil || ran && !pushback(raw) {
 			g.newChats.Hold(wire.Refused)
 		}
-		g.fail(id, wire.Refused)
+		g.fail(id, wire.Refused, writefail.StepRoute, err)
 		return
 	}
 	chat, existing := o.ChatID, false
@@ -244,7 +245,7 @@ func (g *Instagram) deliverNew(id string, o store.Outgoing, req sendRequest) {
 			// Meta named a thread the store holds as another chat: never
 			// sent into, and new chats wait a day.
 			g.newChats.Hold(wire.Refused)
-			g.fail(id, wire.Refused)
+			g.fail(id, wire.Refused, writefail.StepRoute, nil)
 			return
 		}
 		if _, held := g.st.ChatFor(Name, placed); held {
@@ -272,7 +273,7 @@ func (g *Instagram) deliverNew(id string, o store.Outgoing, req sendRequest) {
 		if ran && !pushback(raw) {
 			g.newChats.Hold(wire.Refused)
 		}
-		g.fail(id, wire.Refused)
+		g.fail(id, wire.Refused, writefail.StepSend, err)
 		return
 	}
 	if existing {

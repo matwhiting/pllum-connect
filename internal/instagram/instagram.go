@@ -42,6 +42,7 @@ import (
 	"github.com/matwhiting/pllum-connect/internal/network"
 	"github.com/matwhiting/pllum-connect/internal/store"
 	"github.com/matwhiting/pllum-connect/internal/wire"
+	"github.com/matwhiting/pllum-connect/internal/writefail"
 )
 
 // Name is the network's name in the protocol and in the store.
@@ -202,7 +203,7 @@ func New(st *store.Store, dir string, key [32]byte, emit network.Emit) *Instagra
 	g.sess = &meta.Session{Page: meta.InstagramPage, Pace: g.pace, Values: g.values, KindOf: kindOf, Terminal: terminal}
 	g.searches = &network.Searches{Values: g.values, Clock: networkClock{g}, Dir: dir, Name: Name}
 	g.outbox = network.Outbox{Begin: g.beginSends, End: g.work.Done, Deliver: func(_ context.Context, id string) { g.deliver(id) },
-		Stopped: func(id string) { g.fail(id, wire.Refused) }, Busy: func(d int) { g.busy.Add(int32(d)) }}
+		Stopped: func(id string) { g.fail(id, wire.Refused, writefail.StepStopped, nil) }, Busy: func(d int) { g.busy.Add(int32(d)) }}
 	return g
 }
 

@@ -105,6 +105,10 @@ func TestStepAndCauseRideAlongWithoutChangingTheError(t *testing.T) {
 	if At(StepSend, nil) != nil || Caused(nil, raw) != nil {
 		t.Fatalf("a nil error must stay nil")
 	}
+	// a cause that carries its own gives that one
+	if CauseOf(Caused(&wire.Error{Kind: wire.Unclear}, err)) != raw {
+		t.Fatalf("a cause's own cause was lost")
+	}
 	if StepOf(refused) != "" || CauseOf(refused) != refused {
 		t.Fatalf("an unmarked error has no step and is its own cause")
 	}

@@ -26,6 +26,7 @@ import (
 	"github.com/matwhiting/pllum-connect/internal/network"
 	"github.com/matwhiting/pllum-connect/internal/store"
 	"github.com/matwhiting/pllum-connect/internal/wire"
+	"github.com/matwhiting/pllum-connect/internal/writefail"
 )
 
 // Instagram's writes. Every one is a request to Meta and goes through the
@@ -389,6 +390,16 @@ func writeErr(ran bool, raw, err error) error {
 	return errRefused
 }
 
+// stepErr is writeErr marked with the step it failed at, carrying what
+// made it for the failure line.
+func stepErr(step string, ran bool, raw, err error) error {
+	cause := err
+	if ran {
+		cause = raw
+	}
+	return writefail.At(step, writefail.Caused(writeErr(ran, raw, err), cause))
+}
+
 // threadIDs are the chat's two Instagram thread IDs: the short one the
 // sends, reactions, mutes and pages take, and the long one read receipts
 // take. FetchThreadID is asked once per chat (by its thread key, as
@@ -435,7 +446,7 @@ func (g *Instagram) send(ctx context.Context, m network.Outgoing, toGroup bool) 
 		if chat, ok := g.st.ChatFor(Name, m.ChatID); ok {
 			o, held, err := g.keyed(m.ClientID, chat)
 			if err != nil {
-				return "", err
+				return "", writefail.At(writefail.StepStore, err)
 			}
 			if held && o.State == store.OutFailed {
 				return g.resume(o)
@@ -446,14 +457,14 @@ func (g *Instagram) send(ctx context.Context, m network.Outgoing, toGroup bool) 
 		}
 	}
 	if err := g.writeGate(); err != nil {
-		return "", err
+		return "", writefail.At(writefail.StepGate, err)
 	}
 	if m.Text == "" && m.File == "" {
-		return "", errBadRequest
+		return "", writefail.At(writefail.StepRequest, errBadRequest)
 	}
 	chat, _, err := g.writableChat(m.ChatID)
 	if err != nil {
-		return "", err
+		return "", writefail.At(writefail.StepChat, err)
 	}
 	req := sendRequest{Text: m.Text, Kind: "text", ToGroup: toGroup}
 	if !strings.HasPrefix(m.ReplyTo, "beeper:") {
@@ -463,7 +474,7 @@ func (g *Instagram) send(ctx context.Context, m network.Outgoing, toGroup bool) 
 		name := cmp.Or(m.FileName, filepath.Base(m.File))
 		kind, mimetype, err := fileKind(m.File)
 		if err != nil {
-			return "", err
+			return "", writefail.At(writefail.StepFile, err)
 		}
 		req.File, req.FileName, req.Kind, req.Mimetype = m.File, name, kind, mimetype
 		if req.Text != "" {
@@ -472,14 +483,14 @@ func (g *Instagram) send(ctx context.Context, m network.Outgoing, toGroup bool) 
 	}
 	otid := otidFor(m.ClientID)
 	if _, taken, err := g.st.Outgoing(Name, otidPrefix+itoa(otid)); err != nil {
-		return "", err
+		return "", writefail.At(writefail.StepStore, err)
 	} else if taken {
 		otid = methods.GenerateEpochID() // the key's number is a done send's
 	}
 	req.OTID = itoa(otid)
 	body, err := json.Marshal(req)
 	if err != nil {
-		return "", errInternal
+		return "", writefail.At(writefail.StepStore, errInternal)
 	}
 	id := otidPrefix + req.OTID
 	if err := g.st.PutOutgoing(Name, store.Outgoing{ID: id, ChatID: chat, Kind: outMessage, Client: m.ClientID,
@@ -487,7 +498,7 @@ func (g *Instagram) send(ctx context.Context, m network.Outgoing, toGroup bool) 
 		if raced, held, rerr := g.keyed(m.ClientID, chat); rerr == nil && held {
 			return raced.ID, nil // another call with this key kept it first, and sends it
 		}
-		return "", err
+		return "", writefail.At(writefail.StepStore, err)
 	}
 	g.outbox.Enqueue(id)
 	return id, nil
@@ -516,7 +527,7 @@ func (g *Instagram) keyed(client, chat string) (store.Outgoing, bool, error) {
 		return store.Outgoing{}, false, nil
 	}
 	if o.ChatID != chat || o.Kind != outMessage {
-		return store.Outgoing{}, false, errBadRequest
+		return store.Outgoing{}, false, writefail.At(writefail.StepRequest, errBadRequest)
 	}
 	return o, true, nil
 }
@@ -526,13 +537,13 @@ func (g *Instagram) keyed(client, chat string) (store.Outgoing, bool, error) {
 // line again.
 func (g *Instagram) resume(o store.Outgoing) (string, error) {
 	if err := g.writeGate(); err != nil {
-		return "", err
+		return "", writefail.At(writefail.StepGate, err)
 	}
 	g.rmu.Lock()
 	cur, ok, err := g.st.Outgoing(Name, o.ID)
 	if err != nil || !ok {
 		g.rmu.Unlock()
-		return "", cmp.Or[error](err, errNotFound)
+		return "", writefail.At(writefail.StepStore, cmp.Or[error](err, errNotFound))
 	}
 	if cur.State != store.OutFailed {
 		g.rmu.Unlock()
@@ -540,7 +551,7 @@ func (g *Instagram) resume(o store.Outgoing) (string, error) {
 	}
 	if err := g.st.SetOutgoingState(Name, cur.ID, store.OutSending, ""); err != nil {
 		g.rmu.Unlock()
-		return "", err
+		return "", writefail.At(writefail.StepStore, err)
 	}
 	g.rmu.Unlock()
 	g.outbox.Enqueue(cur.ID)
@@ -562,7 +573,7 @@ func (g *Instagram) SendState(messageID string) network.SendState {
 	case store.OutSent:
 		st.State = network.SendSent
 	case store.OutFailed:
-		st.State, st.Kind = network.SendFailed, wire.Kind(o.Fail)
+		st.State, st.Kind, st.FailStep = network.SendFailed, wire.Kind(o.Fail), o.FailStep
 	case store.OutUnknown:
 		st.State = network.SendUnknown
 	}
@@ -588,7 +599,7 @@ func (g *Instagram) forgetCutOff() {
 	}
 	for _, o := range rows {
 		if neverAskedGroup(o) {
-			g.fail(o.ID, wire.NotConnected)
+			g.fail(o.ID, wire.NotConnected, writefail.StepStopped, nil)
 			continue
 		}
 		_ = g.st.SetOutgoingState(Name, o.ID, store.OutUnknown, "")
@@ -642,11 +653,6 @@ func (g *Instagram) beginSends() (context.Context, bool) {
 	return g.ctx, ok
 }
 
-// fail marks a write failed with kind.
-func (g *Instagram) fail(id string, kind wire.Kind) {
-	_ = g.st.SetOutgoingState(Name, id, store.OutFailed, string(kind))
-}
-
 // settle marks a write sent, keeping the ID of the line it became.
 func (g *Instagram) settle(id, lineID string) {
 	if lineID != "" {
@@ -665,7 +671,7 @@ func (g *Instagram) deliver(id string) {
 	}
 	var req sendRequest
 	if json.Unmarshal(o.Request, &req) != nil || req.OTID == "" {
-		g.fail(id, wire.Internal)
+		g.fail(id, wire.Internal, writefail.StepStore, nil)
 		return
 	}
 	if req.NewChat {
@@ -680,13 +686,13 @@ func (g *Instagram) deliver(id string) {
 	defer cancel()
 	gen, cli, w := g.writer()
 	if w == nil {
-		g.fail(id, wire.Refused)
+		g.fail(id, wire.Refused, writefail.StepWriter, nil)
 		return
 	}
 	key, _ := strconv.ParseInt(o.ChatID, 10, 64)
 	short, _, err := g.threadIDs(ctx, gen, cli, o.ChatID)
 	if err != nil {
-		g.fail(id, wire.Refused)
+		g.fail(id, wire.Refused, writefail.StepRoute, err)
 		return
 	}
 
@@ -694,7 +700,7 @@ func (g *Instagram) deliver(id string) {
 	var attachment string
 	if req.File != "" {
 		if data, err = readSendFile(req); err != nil {
-			g.fail(id, wire.KindOf(err))
+			g.fail(id, wire.KindOf(err), writefail.StepFile, err)
 			return
 		}
 		var resp *types.MercuryUploadResponse
@@ -702,7 +708,7 @@ func (g *Instagram) deliver(id string) {
 			resp, err = w.Upload(ctx, key, &httpclient.MercuryUploadMedia{Filename: req.FileName, MimeType: req.Mimetype, MediaData: data})
 			return err
 		}); err != nil {
-			g.fail(id, wire.Refused) // an upload is not a message: nothing was sent
+			g.fail(id, wire.Refused, writefail.StepUpload, err) // an upload is not a message: nothing was sent
 			return
 		}
 		var fbid int64
@@ -710,7 +716,7 @@ func (g *Instagram) deliver(id string) {
 			fbid = resp.Payload.RealMetadata.GetFbId()
 		}
 		if fbid == 0 {
-			g.fail(id, wire.Refused)
+			g.fail(id, wire.Refused, writefail.StepUpload, nil) // answered with no attachment
 			return
 		}
 		attachment = itoa(fbid)
@@ -720,12 +726,12 @@ func (g *Instagram) deliver(id string) {
 	progress := progressOf(o)
 	textSent := progress.TextSent
 	if req.TextOTID != "" && !textSent {
-		msg, ok, maybe := g.sendOne(ctx, gen, func(ctx context.Context) (slidetypes.SentMessage, error) {
+		msg, ok, maybe, err := g.sendOne(ctx, gen, func(ctx context.Context) (slidetypes.SentMessage, error) {
 			return sendText(ctx, w, short, req.TextOTID, req.Text, reply)
 		})
 		if !ok {
 			if !maybe {
-				g.fail(id, wire.Refused)
+				g.fail(id, wire.Refused, writefail.StepSend, err)
 			}
 			return // maybe: it stays sending
 		}
@@ -743,7 +749,7 @@ func (g *Instagram) deliver(id string) {
 	var msg slidetypes.SentMessage
 	var maybe bool
 	if req.File != "" {
-		msg, ok, maybe = g.sendOne(ctx, gen, func(ctx context.Context) (slidetypes.SentMessage, error) {
+		msg, ok, maybe, err = g.sendOne(ctx, gen, func(ctx context.Context) (slidetypes.SentMessage, error) {
 			r := &slidetypes.SendMediaRequest{AttachmentFBID: attachment, ThreadID: short, OfflineThreadingID: req.OTID}
 			if reply != "" {
 				r.ReplyToMessageID = &reply
@@ -755,7 +761,7 @@ func (g *Instagram) deliver(id string) {
 			return resp.GetMessage(), nil
 		})
 	} else {
-		msg, ok, maybe = g.sendOne(ctx, gen, func(ctx context.Context) (slidetypes.SentMessage, error) {
+		msg, ok, maybe, err = g.sendOne(ctx, gen, func(ctx context.Context) (slidetypes.SentMessage, error) {
 			return sendText(ctx, w, short, req.OTID, req.Text, reply)
 		})
 	}
@@ -764,10 +770,10 @@ func (g *Instagram) deliver(id string) {
 	case maybe:
 		return // it stays sending
 	case textSent:
-		g.fail(id, wire.Unclear) // its text went, the file did not: the key's next send is the file alone
+		g.fail(id, wire.Unclear, writefail.StepSend, err) // its text went, the file did not: the key's next send is the file alone
 		return
 	default:
-		g.fail(id, wire.Refused)
+		g.fail(id, wire.Refused, writefail.StepSend, err)
 		return
 	}
 	text := req.Text
@@ -796,16 +802,17 @@ func readSendFile(req sendRequest) ([]byte, error) {
 }
 
 // sendOne asks Meta to send one message. ok: Meta answered with it.
-// Otherwise maybe reports whether it may have reached Meta all the same.
-func (g *Instagram) sendOne(ctx context.Context, gen int, fn func(ctx context.Context) (slidetypes.SentMessage, error)) (msg slidetypes.SentMessage, ok, maybe bool) {
+// Otherwise maybe reports whether it may have reached Meta all the same,
+// and err is why not (carrying the client's error, for the failure line).
+func (g *Instagram) sendOne(ctx context.Context, gen int, fn func(ctx context.Context) (slidetypes.SentMessage, error)) (msg slidetypes.SentMessage, ok, maybe bool, err error) {
 	ran, raw, err := g.ask(ctx, gen, func(ctx context.Context) (err error) {
 		msg, err = fn(ctx)
 		return err
 	})
 	if err == nil {
-		return msg, true, false
+		return msg, true, false, nil
 	}
-	return msg, false, ran && unsure(raw)
+	return msg, false, ran && unsure(raw), err
 }
 
 // sendText is one text message, as igconnector's message converter builds
@@ -882,36 +889,36 @@ func (g *Instagram) echoed(m *slidetypes.Message, lineID string) {
 // before Meta had it. A line only Beeper's copy holds is notOnNetwork.
 func (g *Instagram) React(ctx context.Context, chatID, messageID, emoji, transactionID string) error {
 	if err := g.writeGate(); err != nil {
-		return err
+		return writefail.At(writefail.StepGate, err)
 	}
 	if strings.HasPrefix(messageID, "beeper:") {
-		return errNotOnNetwork
+		return writefail.At(writefail.StepChat, errNotOnNetwork)
 	}
 	chat, _, err := g.writableChat(chatID)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepChat, err)
 	}
 	prev, held, err := g.st.OutgoingTxn(Name, transactionID)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	if held && prev.State != store.OutFailed {
 		return nil
 	}
 	if _, ok, err := g.st.Line(Name, chat, messageID); err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	} else if !ok {
-		return errNotFound
+		return writefail.At(writefail.StepChat, errNotFound)
 	}
 	o := prev
 	if held {
 		if err := g.st.SetOutgoingState(Name, o.ID, store.OutSending, ""); err != nil {
-			return err
+			return writefail.At(writefail.StepStore, err)
 		}
 	} else {
 		body, err := json.Marshal(sendRequest{Target: messageID, Emoji: emoji})
 		if err != nil {
-			return errInternal
+			return writefail.At(writefail.StepStore, errInternal)
 		}
 		o = store.Outgoing{ID: "reaction:" + itoa(methods.GenerateEpochID()), ChatID: chat, Kind: outReaction,
 			Txn: transactionID, MadeMs: g.clock.Now().UnixMilli(), Request: body}
@@ -919,7 +926,7 @@ func (g *Instagram) React(ctx context.Context, chatID, messageID, emoji, transac
 			if _, raced, _ := g.st.OutgoingTxn(Name, transactionID); raced {
 				return nil // another call with this transaction kept it first, and sends it
 			}
-			return err
+			return writefail.At(writefail.StepStore, err)
 		}
 	}
 	return g.react(o, emoji)
@@ -930,8 +937,8 @@ func (g *Instagram) React(ctx context.Context, chatID, messageID, emoji, transac
 func (g *Instagram) react(o store.Outgoing, emoji string) error {
 	var req sendRequest
 	if json.Unmarshal(o.Request, &req) != nil {
-		g.fail(o.ID, wire.Internal)
-		return errInternal
+		g.failRow(o.ID, wire.Internal, writefail.StepStore)
+		return writefail.At(writefail.StepStore, errInternal)
 	}
 	ctx, cancel := g.writeCtx()
 	defer cancel()
@@ -940,8 +947,8 @@ func (g *Instagram) react(o store.Outgoing, emoji string) error {
 	if emoji == "" {
 		own, ok, err := g.st.OwnReaction(Name, o.ChatID, req.Target)
 		if err != nil {
-			g.fail(o.ID, wire.Refused)
-			return err
+			g.failRow(o.ID, wire.Refused, writefail.StepStore)
+			return writefail.At(writefail.StepStore, err)
 		}
 		if !ok {
 			g.settle(o.ID, "") // he has none to remove: nothing is asked
@@ -951,13 +958,13 @@ func (g *Instagram) react(o store.Outgoing, emoji string) error {
 	}
 	gen, cli, w := g.writer()
 	if w == nil {
-		g.fail(o.ID, wire.Refused)
-		return errNotConnected
+		g.failRow(o.ID, wire.Refused, writefail.StepWriter)
+		return writefail.At(writefail.StepWriter, errNotConnected)
 	}
 	short, _, err := g.threadIDs(ctx, gen, cli, o.ChatID)
 	if err != nil {
-		g.fail(o.ID, wire.Refused)
-		return err
+		g.failRow(o.ID, wire.Refused, writefail.StepRoute)
+		return writefail.At(writefail.StepRoute, err)
 	}
 	ran, raw, err := g.ask(ctx, gen, func(ctx context.Context) error {
 		_, err := w.SendReaction(ctx, &slidetypes.CreateReactionRequest{Input: slidetypes.ReactionInput{
@@ -967,10 +974,10 @@ func (g *Instagram) react(o store.Outgoing, emoji string) error {
 	})
 	if err != nil {
 		if ran && unsure(raw) {
-			return errUnclear // it stays sending
+			return writefail.At(writefail.StepSend, writefail.Caused(errUnclear, raw)) // it stays sending
 		}
-		g.fail(o.ID, wire.Refused)
-		return writeErr(ran, raw, err)
+		g.failRow(o.ID, wire.Refused, writefail.StepSend)
+		return stepErr(writefail.StepSend, ran, raw, err)
 	}
 	sender, _ := g.personOf(g.viewer())
 	_ = g.st.SetReaction(Name, o.ChatID, req.Target, store.Reaction{Emoji: chosen, SenderID: sender, FromMe: true})
@@ -986,11 +993,11 @@ func (g *Instagram) react(o store.Outgoing, emoji string) error {
 // way.
 func (g *Instagram) MarkRead(ctx context.Context, chatID, through string) error {
 	if err := g.writeGate(); err != nil {
-		return err
+		return writefail.At(writefail.StepGate, err)
 	}
 	chat, _, err := g.writableChat(chatID)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepChat, err)
 	}
 	var upTo store.Line
 	var ok bool
@@ -999,14 +1006,14 @@ func (g *Instagram) MarkRead(ctx context.Context, chatID, through string) error 
 			return nil // nothing to read
 		}
 	} else if upTo, ok, err = g.st.Line(Name, chat, through); err == nil && !ok {
-		return errNotFound
+		return writefail.At(writefail.StepChat, errNotFound)
 	}
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	lines, err := g.st.Unread(Name, chat, upTo.TimeMs)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	var target *store.Line
 	for i := len(lines) - 1; i >= 0; i-- {
@@ -1020,11 +1027,11 @@ func (g *Instagram) MarkRead(ctx context.Context, chatID, through string) error 
 		defer cancel()
 		gen, cli, w := g.writer()
 		if w == nil {
-			return errNotConnected
+			return writefail.At(writefail.StepWriter, errNotConnected)
 		}
 		_, long, err := g.threadIDs(wctx, gen, cli, chat)
 		if err != nil {
-			return err
+			return writefail.At(writefail.StepRoute, err)
 		}
 		md := slidetypes.MarkReadMetadata{IGThreadIGID: long}
 		item := ""
@@ -1032,19 +1039,19 @@ func (g *Instagram) MarkRead(ctx context.Context, chatID, through string) error 
 			_, err := w.MarkRead(ctx, &slidetypes.MarkReadRequest{Metadata: md, Data: slidetypes.MarkReadData{MessageID: target.ID, ItemID: &item}})
 			return err
 		}); err != nil {
-			return writeErr(ran, raw, err)
+			return stepErr(writefail.StepSend, ran, raw, err)
 		}
 		if ran, raw, err := g.ask(wctx, gen, func(ctx context.Context) error {
 			_, err := w.MarkReadValidation(ctx, &slidetypes.MarkReadRequest{Metadata: md, Data: slidetypes.MarkReadData{
 				MessageID: target.ID, MessageTimestampMS: jsontime.UnixMilliString{Time: time.UnixMilli(target.TimeMs)}}})
 			return err
 		}); err != nil {
-			return writeErr(ran, raw, err)
+			return stepErr(writefail.StepConfirm, ran, raw, err)
 		}
 	}
 	ms := upTo.TimeMs
 	if err := g.st.PutChat(Name, store.ChatInfo{ID: chat, ReadThroughMs: &ms, ReadForwardOnly: true}); err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	g.changed()
 	return nil
@@ -1055,10 +1062,10 @@ func (g *Instagram) MarkRead(ctx context.Context, chatID, through string) error 
 func (g *Instagram) MarkUnread(ctx context.Context, chatID string) error {
 	chat, _, err := g.writableChat(chatID)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepChat, err)
 	}
 	if err := g.markUnreadHere(chat); err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	g.changed()
 	return nil
@@ -1067,21 +1074,21 @@ func (g *Instagram) MarkUnread(ctx context.Context, chatID string) error {
 // SetMuted mutes the chat for ever (MuteSeconds -1) or unmutes it (0).
 func (g *Instagram) SetMuted(ctx context.Context, chatID string, muted bool) error {
 	if err := g.writeGate(); err != nil {
-		return err
+		return writefail.At(writefail.StepGate, err)
 	}
 	chat, _, err := g.writableChat(chatID)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepChat, err)
 	}
 	wctx, cancel := g.writeCtx()
 	defer cancel()
 	gen, cli, w := g.writer()
 	if w == nil {
-		return errNotConnected
+		return writefail.At(writefail.StepWriter, errNotConnected)
 	}
 	short, _, err := g.threadIDs(wctx, gen, cli, chat)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepRoute, err)
 	}
 	seconds := 0
 	if muted {
@@ -1091,10 +1098,10 @@ func (g *Instagram) SetMuted(ctx context.Context, chatID string, muted bool) err
 		_, err := w.MuteThread(ctx, &slidetypes.MuteThreadRequest{ThreadID: short, MuteSeconds: seconds, OfflineThreadingID: itoa(otidFor(""))})
 		return err
 	}); err != nil {
-		return writeErr(ran, raw, err)
+		return stepErr(writefail.StepSend, ran, raw, err)
 	}
 	if err := g.st.PutChat(Name, store.ChatInfo{ID: chat, Muted: &muted}); err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	g.changed()
 	return nil
