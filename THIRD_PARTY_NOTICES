@@ -5521,7 +5521,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
   defined by the Mozilla Public License, v. 2.0.
 
 ================================================================================
-golang.org/x/crypto v0.59.0
+golang.org/x/crypto v0.60.0
 --------------------------------------------------------------------------------
 LICENSE
 --------------------------------------------------------------------------------
@@ -5637,7 +5637,7 @@ rights granted to you under this License for this implementation of Go
 shall terminate as of the date such litigation is filed.
 
 ================================================================================
-golang.org/x/net v0.62.0
+golang.org/x/net v0.64.0
 --------------------------------------------------------------------------------
 LICENSE
 --------------------------------------------------------------------------------
