@@ -2,7 +2,7 @@ package store
 
 // schemaVersion is the version written to meta. An older store is brought up
 // to it; a store from a newer helper is refused rather than guessed at.
-const schemaVersion = 12 // 2 added beeper_ids; 3 messages.early; 4 messages.copied; 5 the outbox's write; 6 one row per transaction; 7 the caller's send key; 8 chats.mute_end_ms; 9 stored exact-time twins folded; 10 outgoing.line_id; 11 participants.handle; 12 messages.older
+const schemaVersion = 13 // 2 added beeper_ids; 3 messages.early; 4 messages.copied; 5 the outbox's write; 6 one row per transaction; 7 the caller's send key; 8 chats.mute_end_ms; 9 stored exact-time twins folded; 10 outgoing.line_id; 11 participants.handle; 12 messages.older; 13 outgoing.fail_step
 
 // schema makes every table. Every key starts with network, so each network
 // keeps to its own rows. Chats and messages have an integer rid, stable for
@@ -163,7 +163,8 @@ var schema = []string{
 	// what to send (request, and message once the network has built it), so
 	// a send cut off by a crash is sent again under the same ID. kind is
 	// what is sent ('message' or 'reaction'); state is 'sending', 'sent' or
-	// 'failed', with the error kind in fail. client_id is the caller's own
+	// 'failed', with the error kind in fail and the step it failed at in
+	// fail_step (writefail's words; null when not known). client_id is the caller's own
 	// key for a send, so a send repeated after an answer was lost is the
 	// same send.
 	`CREATE TABLE IF NOT EXISTS outgoing (
@@ -179,6 +180,7 @@ var schema = []string{
 		message BLOB,
 		client_id TEXT,
 		line_id TEXT,
+		fail_step TEXT,
 		PRIMARY KEY (network, msg_id)
 	)`,
 	// One outbox row per caller transaction, so two calls racing with the
@@ -244,6 +246,7 @@ var addedColumns = []struct{ table, column, definition string }{
 	{"outgoing", "line_id", "TEXT"},                        // 10
 	{"participants", "handle", "TEXT"},                     // 11
 	{"messages", "older", "INTEGER NOT NULL DEFAULT 0"},    // 12: every line held before stays as it counted
+	{"outgoing", "fail_step", "TEXT"},                      // 13: a write failed before it has no step
 }
 
 // lateSchema runs after addedColumns, on every open: what needs a column an

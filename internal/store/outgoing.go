@@ -21,17 +21,20 @@ const (
 // what it built from it (an upload done, a quote filled), kept before the
 // send is tried, so a send cut off by a crash goes again unchanged.
 type Outgoing struct {
-	ID      string
-	ChatID  string
-	Kind    string // what is sent: "message" or "reaction"
-	State   string // OutSending, OutSent or OutFailed
-	Fail    string // the error kind, when failed
-	Txn     string // the caller's transaction ID, when it gave one
-	Client  string // the caller's own key for a send, when it gave one
-	LineID  string // the ID of the line the send became, once the network says; empty until then
-	MadeMs  int64
-	Request []byte
-	Message []byte
+	ID     string
+	ChatID string
+	Kind   string // what is sent: "message" or "reaction"
+	State  string // OutSending, OutSent or OutFailed
+	Fail   string // the error kind, when failed
+	// FailStep is the step a failed write failed at (writefail's words),
+	// when the network said; empty otherwise.
+	FailStep string
+	Txn      string // the caller's transaction ID, when it gave one
+	Client   string // the caller's own key for a send, when it gave one
+	LineID   string // the ID of the line the send became, once the network says; empty until then
+	MadeMs   int64
+	Request  []byte
+	Message  []byte
 }
 
 // PutOutgoing keeps a new write as sending, or as failed (o.State OutFailed,
@@ -54,13 +57,13 @@ func (s *Store) PutOutgoing(network string, o Outgoing) error {
 				return err
 			}
 		}
-		state, fail := OutSending, ""
+		state, fail, step := OutSending, "", ""
 		if o.State == OutFailed {
-			state, fail = OutFailed, o.Fail
+			state, fail, step = OutFailed, o.Fail, o.FailStep
 		}
-		_, err = tx.Exec(`INSERT INTO outgoing (network, msg_id, chat_id, kind, state, fail, txn, made_ms, request, message, client_id)
-				VALUES (?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, NULLIF(?, ''))`,
-			network, o.ID, chat, o.Kind, state, fail, o.Txn, o.MadeMs, nilIfEmpty(o.Request), nilIfEmpty(o.Message), o.Client)
+		_, err = tx.Exec(`INSERT INTO outgoing (network, msg_id, chat_id, kind, state, fail, fail_step, txn, made_ms, request, message, client_id)
+				VALUES (?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, NULLIF(?, ''))`,
+			network, o.ID, chat, o.Kind, state, fail, step, o.Txn, o.MadeMs, nilIfEmpty(o.Request), nilIfEmpty(o.Message), o.Client)
 		return err
 	})
 }
@@ -93,8 +96,8 @@ func (s *Store) SetOutgoingChat(network, id, chatID string, request []byte) erro
 	})
 }
 
-// SetOutgoingState moves a write to sent, failed (with the error kind) or
-// unknown, or back to sending.
+// SetOutgoingState moves a write to sent, failed (with the error kind, and
+// no step: FailOutgoing keeps one) or unknown, or back to sending.
 func (s *Store) SetOutgoingState(network, id, state, fail string) error {
 	if network == "" || id == "" || (state != OutSending && state != OutSent && state != OutFailed && state != OutUnknown) {
 		return errBadRequest
@@ -102,9 +105,22 @@ func (s *Store) SetOutgoingState(network, id, state, fail string) error {
 	if state != OutFailed {
 		fail = ""
 	}
+	return s.setOutgoingState(network, id, state, fail, "")
+}
+
+// FailOutgoing moves a write to failed with the error kind and the step it
+// failed at.
+func (s *Store) FailOutgoing(network, id, fail, step string) error {
+	if network == "" || id == "" || fail == "" {
+		return errBadRequest
+	}
+	return s.setOutgoingState(network, id, OutFailed, fail, step)
+}
+
+func (s *Store) setOutgoingState(network, id, state, fail, step string) error {
 	return s.write(func(tx *sql.Tx) error {
-		_, err := tx.Exec(`UPDATE outgoing SET state = ?, fail = NULLIF(?, '') WHERE network = ? AND msg_id = ?`,
-			state, fail, network, id)
+		_, err := tx.Exec(`UPDATE outgoing SET state = ?, fail = NULLIF(?, ''), fail_step = NULLIF(?, '') WHERE network = ? AND msg_id = ?`,
+			state, fail, step, network, id)
 		return err
 	})
 }
@@ -123,11 +139,11 @@ func (s *Store) SetOutgoingLine(network, id, lineID string) error {
 }
 
 const outgoingColumns = `msg_id, chat_id, kind, state, COALESCE(fail, ''), COALESCE(txn, ''), made_ms, request, message,
-	COALESCE(client_id, ''), COALESCE(line_id, '')`
+	COALESCE(client_id, ''), COALESCE(line_id, ''), COALESCE(fail_step, '')`
 
 func scanOutgoing(row interface{ Scan(...any) error }) (Outgoing, error) {
 	var o Outgoing
-	err := row.Scan(&o.ID, &o.ChatID, &o.Kind, &o.State, &o.Fail, &o.Txn, &o.MadeMs, &o.Request, &o.Message, &o.Client, &o.LineID)
+	err := row.Scan(&o.ID, &o.ChatID, &o.Kind, &o.State, &o.Fail, &o.Txn, &o.MadeMs, &o.Request, &o.Message, &o.Client, &o.LineID, &o.FailStep)
 	return o, err
 }
 
