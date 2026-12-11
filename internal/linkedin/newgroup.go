@@ -15,6 +15,7 @@ import (
 	"github.com/matwhiting/pllum-connect/internal/network"
 	"github.com/matwhiting/pllum-connect/internal/store"
 	"github.com/matwhiting/pllum-connect/internal/wire"
+	"github.com/matwhiting/pllum-connect/internal/writefail"
 )
 
 // Groups. GroupWith finds the group the store holds with exactly these
@@ -134,26 +135,26 @@ func (l *LinkedIn) heldGroup(ids []string) (string, bool, error) {
 // an ordinary send that failed), which makes a new send.
 func (l *LinkedIn) SendToGroup(ctx context.Context, m network.Outgoing) (string, string, error) {
 	if !l.newGroups || l.newChats == nil {
-		return "", "", errUnsupported
+		return "", "", writefail.At(writefail.StepRequest, errUnsupported)
 	}
 	if m.Group == nil || m.ChatID != "" || m.To != nil || !m.Group.Valid() || m.Group.Name != "" ||
 		m.ClientID == "" || strings.TrimSpace(m.Text) == "" || m.File != "" || m.ReplyTo != "" {
-		return "", "", errBadRequest
+		return "", "", writefail.At(writefail.StepRequest, errBadRequest)
 	}
 	ids, err := l.memberIDs(m.Group.Members)
 	if err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepRequest, err)
 	}
 	l.ncmu.Lock()
 	defer l.ncmu.Unlock()
 	if id, chat, done, err := l.repeatGroup(m.ClientID, ids); err != nil || done {
-		return id, chat, err
+		return id, chat, writefail.At(writefail.StepRequest, err)
 	}
 	if _, _, err := l.writeGate(); err != nil {
-		return "", "", err // never during a pause
+		return "", "", writefail.At(writefail.StepGate, err) // never during a pause
 	}
 	if chat, ok, err := l.heldGroup(ids); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepStore, err)
 	} else if ok {
 		m.ChatID, m.Group = chat, nil
 		id, err := l.send(ctx, m, ids)
@@ -161,17 +162,17 @@ func (l *LinkedIn) SendToGroup(ctx context.Context, m network.Outgoing) (string,
 	}
 	for _, id := range ids {
 		if _, ok := l.st.KnownParticipant(Name, id); !ok {
-			return "", "", errNotFound // no listing named them: nothing is asked
+			return "", "", writefail.At(writefail.StepLookup, errNotFound) // no listing named them: nothing is asked
 		}
 	}
 	if err := l.newChats.TakeGroup(); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepGate, err)
 	}
 	req := sendRequest{Text: m.Text, OriginToken: uuid.NewString(), NewGroup: true, Members: ids}
 	body, err := json.Marshal(req)
 	if err != nil {
 		l.newChats.GiveGroup()
-		return "", "", errInternal
+		return "", "", writefail.At(writefail.StepStore, errInternal)
 	}
 	id := pendingPrefix + req.OriginToken
 	// No chat row yet: it is stored once LinkedIn answers with the message.
@@ -181,7 +182,7 @@ func (l *LinkedIn) SendToGroup(ctx context.Context, m network.Outgoing) (string,
 		if rid, chat, done, rerr := l.repeatGroup(m.ClientID, ids); rerr == nil && done {
 			return rid, chat, nil // another call with this key kept it first
 		}
-		return "", "", err
+		return "", "", writefail.At(writefail.StepStore, err)
 	}
 	l.outbox.Enqueue(id)
 	return id, "", nil
@@ -253,7 +254,7 @@ func neverAskedGroup(o store.Outgoing) bool {
 //     asked, the counts given back.
 func (l *LinkedIn) deliverGroup(base context.Context, id string, o store.Outgoing, req sendRequest) {
 	if !l.newGroups || l.newChats == nil {
-		l.fail(id, wire.Unsupported)
+		l.fail(id, wire.Unsupported, writefail.StepRequest, nil)
 		return
 	}
 	if progressOf(o).GroupAsked {
@@ -262,7 +263,7 @@ func (l *LinkedIn) deliverGroup(base context.Context, id string, o store.Outgoin
 	}
 	if len(req.Members) < 2 || len(req.Members) > network.MaxGroupMembers || req.Text == "" {
 		l.newChats.GiveGroup()
-		l.fail(id, wire.Internal)
+		l.fail(id, wire.Internal, writefail.StepStore, nil)
 		return
 	}
 	// Made meanwhile (an earlier send, under another key, for the same
@@ -270,13 +271,13 @@ func (l *LinkedIn) deliverGroup(base context.Context, id string, o store.Outgoin
 	// Sends go one at a time, so an earlier one has stored its group by now.
 	if chat, ok, err := l.heldGroup(req.Members); err != nil {
 		l.newChats.GiveGroup()
-		l.fail(id, wire.Internal) // nothing asked
+		l.fail(id, wire.Internal, writefail.StepStore, err) // nothing asked
 		return
 	} else if ok {
 		body, err := json.Marshal(sendRequest{Text: req.Text, OriginToken: req.OriginToken, Members: req.Members})
 		if err != nil || l.st.SetOutgoingChat(Name, id, chat, body) != nil {
 			l.newChats.GiveGroup()
-			l.fail(id, wire.Internal) // nothing asked
+			l.fail(id, wire.Internal, writefail.StepStore, err) // nothing asked
 			return
 		}
 		l.newChats.GiveGroup()
@@ -287,7 +288,7 @@ func (l *LinkedIn) deliverGroup(base context.Context, id string, o store.Outgoin
 	// LinkedIn pushed back): asked nothing.
 	if l.newChats.Held() {
 		l.newChats.GiveGroup()
-		l.fail(id, wire.NewChatHold)
+		l.fail(id, wire.NewChatHold, writefail.StepGate, nil)
 		return
 	}
 	gen, cli := l.running()
@@ -297,13 +298,13 @@ func (l *LinkedIn) deliverGroup(base context.Context, id string, o store.Outgoin
 			kind = wire.RateLimited
 		}
 		l.newChats.GiveGroup()
-		l.fail(id, kind) // never asked
+		l.fail(id, kind, writefail.StepWriter, nil) // never asked
 		return
 	}
 	// Kept before the ask: a try that finds it kept knows it was asked.
 	if !l.markGroupAsked(id, true) {
 		l.newChats.GiveGroup()
-		l.fail(id, wire.Internal) // never asked
+		l.fail(id, wire.Internal, writefail.StepStore, nil) // never asked
 		return
 	}
 	ctx, cancel := writeCtx(base)
@@ -336,18 +337,19 @@ func (l *LinkedIn) deliverGroup(base context.Context, id string, o store.Outgoin
 		if l.markGroupAsked(id, false) {
 			l.newChats.GiveGroup()
 		}
-		l.fail(id, kind)
+		l.fail(id, kind, writefail.StepCreate, causeOf(ran, raw, err))
 		return
 	case wire.KindOf(err) == wire.RateLimited:
-		l.fail(id, wire.RateLimited) // LinkedIn pushed back: the pause has begun, and held new chats and groups
+		l.fail(id, wire.RateLimited, writefail.StepCreate, raw) // LinkedIn pushed back: the pause has begun, and held new chats and groups
 		return
 	case refusedStatus(raw):
 		l.newChats.Hold(wire.Refused)
-		l.fail(id, wire.Refused)
+		l.fail(id, wire.Refused, writefail.StepCreate, raw)
 		return
 	default:
 		// It may have reached LinkedIn: never asked again.
 		_ = l.st.SetOutgoingState(Name, id, store.OutUnknown, "")
+		l.noteUnclear(id, writefail.StepCreate, raw)
 		return
 	}
 	chat := ""
