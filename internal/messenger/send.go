@@ -25,6 +25,7 @@ import (
 	"github.com/matwhiting/pllum-connect/internal/network"
 	"github.com/matwhiting/pllum-connect/internal/store"
 	"github.com/matwhiting/pllum-connect/internal/wire"
+	"github.com/matwhiting/pllum-connect/internal/writefail"
 )
 
 // sendRequest is what the outbox keeps of a write.
@@ -128,7 +129,7 @@ func (m *Messenger) send(ctx context.Context, o network.Outgoing, toGroup bool) 
 		if chat, ok := m.st.ChatFor(Name, o.ChatID); ok {
 			prev, held, err := m.keyed(o.ClientID, chat)
 			if err != nil {
-				return "", err
+				return "", writefail.At(writefail.StepStore, err)
 			}
 			if held && prev.State == store.OutFailed {
 				return m.resume(prev)
@@ -139,14 +140,14 @@ func (m *Messenger) send(ctx context.Context, o network.Outgoing, toGroup bool) 
 		}
 	}
 	if err := m.writeGate(); err != nil {
-		return "", err
+		return "", writefail.At(writefail.StepGate, err)
 	}
 	if o.Text == "" && o.File == "" {
-		return "", errBadRequest
+		return "", writefail.At(writefail.StepRequest, errBadRequest)
 	}
 	chat, err := m.writableChat(o.ChatID)
 	if err != nil {
-		return "", err
+		return "", writefail.At(writefail.StepChat, err)
 	}
 	// An encrypted group, or a one-to-one with an encrypted side, sends
 	// through whatsmeow; any other chat on its unencrypted thread (a
@@ -154,7 +155,7 @@ func (m *Messenger) send(ctx context.Context, o network.Outgoing, toGroup bool) 
 	encrypted := m.hasEncryptedSide(chat)
 	if !encrypted {
 		if _, ok := m.threadOfChat(chat); !ok {
-			return "", errNotOnNetwork
+			return "", writefail.At(writefail.StepChat, errNotOnNetwork)
 		}
 	}
 	req := sendRequest{Text: o.Text, Kind: "text", ToGroup: toGroup}
@@ -165,7 +166,7 @@ func (m *Messenger) send(ctx context.Context, o network.Outgoing, toGroup bool) 
 		name := cmp.Or(o.FileName, filepath.Base(o.File))
 		kind, mimetype, err := fileKind(o.File, name)
 		if err != nil {
-			return "", err
+			return "", writefail.At(writefail.StepFile, err)
 		}
 		req.File, req.FileName, req.Kind, req.Mimetype = o.File, name, kind, mimetype
 	}
@@ -179,7 +180,7 @@ func (m *Messenger) send(ctx context.Context, o network.Outgoing, toGroup bool) 
 	} else {
 		otid := otidFor(o.ClientID)
 		if _, taken, err := m.st.Outgoing(Name, otidPrefix+itoa(otid)); err != nil {
-			return "", err
+			return "", writefail.At(writefail.StepStore, err)
 		} else if taken {
 			otid = methods.GenerateEpochID() // the key's number is a done send's
 		}
@@ -191,14 +192,14 @@ func (m *Messenger) send(ctx context.Context, o network.Outgoing, toGroup bool) 
 	}
 	body, err := json.Marshal(req)
 	if err != nil {
-		return "", errInternal
+		return "", writefail.At(writefail.StepStore, errInternal)
 	}
 	if err := m.st.PutOutgoing(Name, store.Outgoing{ID: id, ChatID: chat, Kind: outMessage, Client: o.ClientID,
 		MadeMs: m.clock.Now().UnixMilli(), Request: body}); err != nil {
 		if raced, held, rerr := m.keyed(o.ClientID, chat); rerr == nil && held {
 			return raced.ID, nil // another call with this key kept it first, and sends it
 		}
-		return "", err
+		return "", writefail.At(writefail.StepStore, err)
 	}
 	m.sends.outbox.Enqueue(id)
 	return id, nil
@@ -227,7 +228,7 @@ func (m *Messenger) keyed(client, chat string) (store.Outgoing, bool, error) {
 		return store.Outgoing{}, false, nil
 	}
 	if o.ChatID != chat || o.Kind != outMessage {
-		return store.Outgoing{}, false, errBadRequest
+		return store.Outgoing{}, false, writefail.At(writefail.StepRequest, errBadRequest)
 	}
 	return o, true, nil
 }
@@ -237,13 +238,13 @@ func (m *Messenger) keyed(client, chat string) (store.Outgoing, bool, error) {
 // file alone after its text. Once in line it is not put in line again.
 func (m *Messenger) resume(o store.Outgoing) (string, error) {
 	if err := m.writeGate(); err != nil {
-		return "", err
+		return "", writefail.At(writefail.StepGate, err)
 	}
 	m.sends.resume.Lock()
 	cur, ok, err := m.st.Outgoing(Name, o.ID)
 	if err != nil || !ok {
 		m.sends.resume.Unlock()
-		return "", cmp.Or[error](err, errNotFound)
+		return "", writefail.At(writefail.StepStore, cmp.Or[error](err, errNotFound))
 	}
 	if cur.State != store.OutFailed {
 		m.sends.resume.Unlock()
@@ -253,11 +254,11 @@ func (m *Messenger) resume(o store.Outgoing) (string, error) {
 	p.Asking = false
 	if err := m.keepProgress(cur.ID, p); err != nil {
 		m.sends.resume.Unlock()
-		return "", err
+		return "", writefail.At(writefail.StepStore, err)
 	}
 	if err := m.st.SetOutgoingState(Name, cur.ID, store.OutSending, ""); err != nil {
 		m.sends.resume.Unlock()
-		return "", err
+		return "", writefail.At(writefail.StepStore, err)
 	}
 	m.sends.resume.Unlock()
 	m.sends.outbox.Enqueue(cur.ID)
@@ -276,7 +277,7 @@ func (m *Messenger) SendState(messageID string) network.SendState {
 	case store.OutSent:
 		st.State = network.SendSent
 	case store.OutFailed:
-		st.State, st.Kind = network.SendFailed, wire.Kind(o.Fail)
+		st.State, st.Kind, st.FailStep = network.SendFailed, wire.Kind(o.Fail), o.FailStep
 	case store.OutUnknown:
 		st.State = network.SendUnknown
 	}
@@ -310,9 +311,9 @@ func (m *Messenger) forgetCutOff() {
 		case o.Kind != outMessage || p.Asking:
 			_ = m.st.SetOutgoingState(Name, o.ID, store.OutUnknown, "")
 		case p.TextSent:
-			_ = m.st.SetOutgoingState(Name, o.ID, store.OutFailed, string(wire.Unclear))
+			m.fail(o.ID, wire.Unclear, writefail.StepStopped, nil)
 		default:
-			_ = m.st.SetOutgoingState(Name, o.ID, store.OutFailed, string(wire.Refused))
+			m.fail(o.ID, wire.Refused, writefail.StepStopped, nil)
 		}
 	}
 }
@@ -345,16 +346,7 @@ func (m *Messenger) failStopped(id string) {
 			kind = wire.Unclear
 		}
 	}
-	m.fail(id, kind)
-}
-
-// fail marks a write still sending failed with kind; one already settled
-// (by its echo) stays as it is.
-func (m *Messenger) fail(id string, kind wire.Kind) {
-	if o, ok, err := m.st.Outgoing(Name, id); err == nil && ok && o.State != store.OutSending {
-		return
-	}
-	_ = m.st.SetOutgoingState(Name, id, store.OutFailed, string(kind))
+	m.fail(id, kind, writefail.StepStopped, nil)
 }
 
 // settle marks a write sent, keeping the ID of the line it became.
@@ -379,7 +371,7 @@ func (m *Messenger) deliver(id string) {
 	}
 	var req sendRequest
 	if json.Unmarshal(o.Request, &req) != nil {
-		m.fail(id, wire.Internal)
+		m.fail(id, wire.Internal, writefail.StepStore, nil)
 		return
 	}
 	if req.Group != nil {
@@ -392,17 +384,17 @@ func (m *Messenger) deliver(id string) {
 	}
 	gen, w := m.writer()
 	if w == nil {
-		m.fail(id, wire.Refused)
+		m.fail(id, wire.Refused, writefail.StepWriter, nil)
 		return
 	}
 	s := &sender{m: m, gen: gen, w: w, o: o, req: req, p: progressOf(o)}
 	if s.encrypted() {
 		if s.jid, err = watypes.ParseJID(o.ChatID); err != nil {
-			m.fail(id, wire.Internal)
+			m.fail(id, wire.Internal, writefail.StepChat, nil)
 			return
 		}
 	} else if s.thread, ok = m.threadOfChat(o.ChatID); !ok {
-		m.fail(id, wire.Internal)
+		m.fail(id, wire.Internal, writefail.StepChat, nil)
 		return
 	}
 	reply, _ := s.replyLine()
@@ -410,12 +402,12 @@ func (m *Messenger) deliver(id string) {
 	if req.File != "" {
 		data, err = readSendFile(req)
 		if err != nil && !s.p.uploaded() {
-			m.fail(id, wire.KindOf(err))
+			m.fail(id, wire.KindOf(err), writefail.StepFile, err)
 			return
 		}
 		if !s.p.uploaded() {
 			if err := s.upload(data); err != nil {
-				m.fail(id, wire.Refused) // an upload is not a message: nothing was sent
+				m.fail(id, wire.Refused, writefail.StepUpload, err) // an upload is not a message: nothing was sent
 				return
 			}
 		}
@@ -424,10 +416,11 @@ func (m *Messenger) deliver(id string) {
 		lineID, ms, out := s.message(false, reply)
 		switch out {
 		case sentMaybe:
+			m.noteUnclear(id, writefail.StepSend, s.err)
 			m.unsettled(id, req) // it may have gone
 			return
 		case sentRefused:
-			m.fail(id, wire.Refused)
+			m.fail(id, wire.Refused, writefail.StepSend, s.err)
 			return
 		}
 		m.storeSent(o.ChatID, lineID, "text", req.Text, reply.ID, nil, ms)
@@ -449,13 +442,14 @@ func (m *Messenger) deliver(id string) {
 	lineID, ms, out := s.message(true, reply)
 	switch out {
 	case sentMaybe:
+		m.noteUnclear(id, writefail.StepSend, s.err)
 		m.unsettled(id, req) // it may have gone
 		return
 	case sentRefused:
 		if s.p.TextSent {
-			m.fail(id, wire.Unclear) // its text went, the file did not: the key's next send is the file alone
+			m.fail(id, wire.Unclear, writefail.StepSend, s.err) // its text went, the file did not: the key's next send is the file alone
 		} else {
-			m.fail(id, wire.Refused)
+			m.fail(id, wire.Refused, writefail.StepSend, s.err)
 		}
 		return
 	}
@@ -493,6 +487,7 @@ type sender struct {
 	p      sendProgress
 	thread int64       // the unencrypted thread it goes on, or
 	jid    watypes.JID // the encrypted chat it goes to
+	err    error       // why the last message was refused, for the failure line
 }
 
 // encrypted reports whether the send goes through the encrypted side.
@@ -540,6 +535,7 @@ var errNotAsked = &wire.Error{Kind: wire.Refused}
 // keeping in the row, as its request leaves, that it is being asked (so a
 // stop during it is unknown at the next start, never sent again).
 func (s *sender) message(file bool, reply store.Line) (lineID string, ms int64, out sendOutcome) {
+	s.err = nil
 	if s.encrypted() {
 		id := s.o.ID
 		if file && s.req.FileID != "" {
@@ -547,6 +543,7 @@ func (s *sender) message(file bool, reply store.Line) (lineID string, ms int64, 
 		}
 		app, err := s.content(file)
 		if err != nil {
+			s.err = err
 			return "", 0, sentRefused
 		}
 		md := &waMsgApplication.MessageApplication_Metadata{}
@@ -562,6 +559,7 @@ func (s *sender) message(file bool, reply store.Line) (lineID string, ms int64, 
 	}
 	n, err := strconv.ParseInt(otid, 10, 64)
 	if err != nil {
+		s.err = err
 		return "", 0, sentRefused
 	}
 	task := textTask(s.thread, n, s.req.Text)
@@ -636,6 +634,7 @@ func (s *sender) sendFB(id string, app *waConsumerApplication.ConsumerApplicatio
 		return err
 	})
 	if err != nil {
+		s.err = err
 		if ran && unsure(raw) {
 			return "", 0, sentMaybe
 		}
@@ -656,6 +655,7 @@ func (s *sender) sendTask(task *socket.SendMessageTask, otid string) (string, in
 	defer cancel()
 	resp, ran, raw, err := s.m.executeThen(ctx, s.gen, s.w, task, s.asking)
 	if err != nil {
+		s.err = err
 		if ran && unsure(raw) {
 			return "", 0, sentMaybe
 		}
@@ -665,34 +665,36 @@ func (s *sender) sendTask(task *socket.SendMessageTask, otid string) (string, in
 	switch {
 	case lineID != "":
 		return lineID, s.m.sentAt(lineID), sentOK
-	case refused:
+	case refused != nil:
+		s.err = refused
 		return "", 0, sentRefused
 	}
 	return "", 0, sentMaybe
 }
 
 // sentOf reads Meta's answer to a send: the message ID its optimistic
-// message became, or refused when Meta marked it failed.
-func sentOf(resp *table.LSTable, otid string) (lineID string, refused bool) {
+// message became, or, when Meta marked it failed, which way it did
+// (markedFailed or failedTask; nil when it did not).
+func sentOf(resp *table.LSTable, otid string) (lineID string, refused error) {
 	if resp == nil {
-		return "", false
+		return "", nil
 	}
 	for _, r := range resp.LSReplaceOptimsiticMessage {
 		if r.OfflineThreadingId == otid && r.MessageId != "" {
-			return r.MessageId, false
+			return r.MessageId, nil
 		}
 	}
 	for _, f := range resp.LSMarkOptimisticMessageFailed {
 		if f.OTID == otid {
-			return "", true
+			return "", markedFailed{}
 		}
 	}
 	for _, f := range resp.LSHandleFailedTask {
 		if f.OTID == otid {
-			return "", true
+			return "", failedTask{}
 		}
 	}
-	return "", false
+	return "", nil
 }
 
 // sentAt is a sent message's time: the one its Meta message ID carries,

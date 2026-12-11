@@ -14,6 +14,7 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 
 	"github.com/matwhiting/pllum-connect/internal/wire"
+	"github.com/matwhiting/pllum-connect/internal/writefail"
 )
 
 // Ended are the messagix errors that mean Meta has ended the session, for
@@ -153,7 +154,7 @@ func (s *Session) Request(ctx context.Context, live func() bool, fn func(ctx con
 		return err
 	}
 	if err := s.Pace.Wait(ctx); err != nil {
-		return &wire.Error{Kind: wire.Timeout}
+		return writefail.Caused(&wire.Error{Kind: wire.Timeout}, err)
 	}
 	if err := s.Gate(); err != nil {
 		return err
@@ -172,7 +173,9 @@ func (s *Session) Request(ctx context.Context, live func() bool, fn func(ctx con
 	s.Pace.Fail(kind)
 	s.KeepRateLimit()
 	pushedBack(kind)
-	return &wire.Error{Kind: ErrorKind(kind)}
+	// the kind is all anything reads; Meta's own error rides along for
+	// the failed write's line alone (writefail)
+	return writefail.Caused(&wire.Error{Kind: ErrorKind(kind)}, err)
 }
 
 // KeepBlock keeps the kind that stopped the session and the hashes of every

@@ -105,8 +105,8 @@ func TestAStoreFromSchemaTenGainsHandles(t *testing.T) {
 	}
 	defer s.Close()
 	var version string
-	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema'`).Scan(&version); err != nil || version != "12" {
-		t.Fatalf("schema = %q, %v; want 12 (through 11)", version, err)
+	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema'`).Scan(&version); err != nil || version != "13" {
+		t.Fatalf("schema = %q, %v; want 13 (through 11)", version, err)
 	}
 	rows, err := s.db.Query(`SELECT handle FROM participants`)
 	if err != nil {
@@ -195,5 +195,74 @@ func TestASendMovesToTheChatItWasFor(t *testing.T) {
 		if err := s.SetOutgoingChat(net, bad.id, bad.chat, []byte(bad.req)); err == nil {
 			t.Errorf("SetOutgoingChat(%q, %q, %q) took it", bad.id, bad.chat, bad.req)
 		}
+	}
+}
+
+func TestAFailedWriteKeepsItsStepAndSchemaTwelveGainsTheColumn(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir, testKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutOutgoing(net, Outgoing{ID: "made-1", ChatID: phoneChat, Kind: "message", MadeMs: base}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FailOutgoing(net, "made-1", "refused", "route"); err != nil {
+		t.Fatal(err)
+	}
+	if o, ok, err := s.Outgoing(net, "made-1"); err != nil || !ok || o.State != OutFailed || o.Fail != "refused" || o.FailStep != "route" {
+		t.Fatalf("Outgoing = %+v, %v, %v; want failed refused at route", o, ok, err)
+	}
+	// going again clears the step; failing without one leaves it empty
+	if err := s.SetOutgoingState(net, "made-1", OutSending, ""); err != nil {
+		t.Fatal(err)
+	}
+	if o, _, _ := s.Outgoing(net, "made-1"); o.FailStep != "" || o.Fail != "" {
+		t.Fatalf("a send going again kept %+v", o)
+	}
+	if err := s.FailOutgoing(net, "made-1", "unclear", "upload"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetOutgoingState(net, "made-1", OutFailed, "refused"); err != nil {
+		t.Fatal(err)
+	}
+	if o, _, _ := s.Outgoing(net, "made-1"); o.Fail != "refused" || o.FailStep != "" {
+		t.Fatalf("a failure with no step kept an old one: %+v", o)
+	}
+	// a write kept failed from the start keeps its step
+	if err := s.PutOutgoing(net, Outgoing{ID: "made-2", ChatID: phoneChat, Kind: "message", MadeMs: base, State: OutFailed,
+		Fail: "notOnNetwork", FailStep: "lookup"}); err != nil {
+		t.Fatal(err)
+	}
+	if o, _, _ := s.Outgoing(net, "made-2"); o.FailStep != "lookup" {
+		t.Fatalf("a write kept failed lost its step: %+v", o)
+	}
+	if err := s.FailOutgoing(net, "made-2", "", "send"); err == nil {
+		t.Fatalf("a failure with no kind was kept")
+	}
+
+	// A schema-12 store: no fail_step column. It keeps its sends and gains the column.
+	for _, q := range []string{
+		`ALTER TABLE outgoing DROP COLUMN fail_step`,
+		`UPDATE meta SET value = '12' WHERE key = 'schema'`,
+	} {
+		if _, err := s.db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	s.Close()
+	s, err = Open(dir, testKey)
+	if err != nil {
+		t.Fatalf("reopening a schema-12 store: %v", err)
+	}
+	defer s.Close()
+	if o, ok, err := s.Outgoing(net, "made-1"); err != nil || !ok || o.Fail != "refused" || o.FailStep != "" {
+		t.Fatalf("after the upgrade Outgoing = %+v, %v, %v", o, ok, err)
+	}
+	if err := s.FailOutgoing(net, "made-1", "refused", "send"); err != nil {
+		t.Fatalf("the upgraded store has no fail_step: %v", err)
+	}
+	if o, _, _ := s.Outgoing(net, "made-1"); o.FailStep != "send" {
+		t.Fatalf("after the upgrade the step is %q", o.FailStep)
 	}
 }

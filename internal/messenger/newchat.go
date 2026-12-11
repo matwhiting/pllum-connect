@@ -1,6 +1,7 @@
 package messenger
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 	"github.com/matwhiting/pllum-connect/internal/network"
 	"github.com/matwhiting/pllum-connect/internal/store"
 	"github.com/matwhiting/pllum-connect/internal/wire"
+	"github.com/matwhiting/pllum-connect/internal/writefail"
 )
 
 // New chats: an encrypted one-to-one started with his first message, only
@@ -164,63 +166,63 @@ func (m *Messenger) encryptedLive() bool {
 // the store holds the chat, else "".
 func (m *Messenger) SendTo(ctx context.Context, o network.Outgoing) (string, string, error) {
 	if m.newChats == nil {
-		return "", "", errUnsupported
+		return "", "", writefail.At(writefail.StepRequest, errUnsupported)
 	}
 	if o.To == nil || o.ChatID != "" {
-		return "", "", errBadRequest
+		return "", "", writefail.At(writefail.StepRequest, errBadRequest)
 	}
 	fbid, err := personFBID(*o.To)
 	if err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepRequest, err)
 	}
 	person := keyID(fbid)
 	m.ncmu.Lock()
 	defer m.ncmu.Unlock()
 	if id, chat, done, err := m.repeatTo(o.ClientID, person); err != nil || done {
-		return id, chat, err
+		return id, chat, writefail.At(writefail.StepRequest, err)
 	}
 	if err := m.writeGate(); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepGate, err)
 	}
 	if o.Text == "" || o.File != "" || o.ReplyTo != "" {
-		return "", "", errBadRequest // a new chat's first message is text
+		return "", "", writefail.At(writefail.StepRequest, errBadRequest) // a new chat's first message is text
 	}
 	if _, self := m.self(); self == fbid {
-		return "", "", errBadRequest
+		return "", "", writefail.At(writefail.StepRequest, errBadRequest)
 	}
 	if chat, ok, err := m.heldOneToOne(fbid); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepStore, err)
 	} else if ok {
 		o.ChatID, o.To = chat, nil
 		id, err := m.Send(ctx, o)
 		return id, chat, err
 	}
 	if _, ok := m.st.KnownParticipant(Name, person); !ok {
-		return "", "", errNotFound // no listing named them: nothing is asked
+		return "", "", writefail.At(writefail.StepLookup, errNotFound) // no listing named them: nothing is asked
 	}
 	if !m.encryptedLive() {
-		return "", "", errNotConnected // encrypted or not sent
+		return "", "", writefail.At(writefail.StepGate, errNotConnected) // encrypted or not sent
 	}
 	if o.ClientID != "" {
 		if _, used, err := m.st.OutgoingClient(Name, o.ClientID); err != nil {
-			return "", "", err
+			return "", "", writefail.At(writefail.StepStore, err)
 		} else if used {
-			return "", "", errBadRequest // the key names an ordinary send elsewhere
+			return "", "", writefail.At(writefail.StepRequest, errBadRequest) // the key names an ordinary send elsewhere
 		}
 	}
 	if err := m.newChats.Take(); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepGate, err)
 	}
 	id := string(newMessageID())
 	body, err := json.Marshal(sendRequest{Text: o.Text, Kind: "text", NewChat: true, Person: person})
 	if err != nil {
-		return "", "", errInternal
+		return "", "", writefail.At(writefail.StepStore, errInternal)
 	}
 	// From here until his message is taken, a listing of the person's
 	// thread does not store it (heldBackEmpty): the creation tasks make it
 	// on Meta before any message is in it.
 	if err := m.keep(pendingKey(person+oneToOneSuffix), id); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepStore, err)
 	}
 	// No chat row yet: it is stored once Meta takes this message.
 	if err := m.st.PutOutgoing(Name, store.Outgoing{ID: id, ChatID: person + oneToOneSuffix, Kind: outMessage, Client: o.ClientID,
@@ -228,7 +230,7 @@ func (m *Messenger) SendTo(ctx context.Context, o network.Outgoing) (string, str
 		if rid, chat, done, rerr := m.repeatTo(o.ClientID, person); rerr == nil && done {
 			return rid, chat, nil // another call with this key kept it first
 		}
-		return "", "", err
+		return "", "", writefail.At(writefail.StepStore, err)
 	}
 	m.sends.outbox.Enqueue(id)
 	return id, "", nil
@@ -244,7 +246,7 @@ func (m *Messenger) repeatTo(client, person string) (id, chat string, done bool,
 	}
 	o, ok, err := m.st.OutgoingClient(Name, client)
 	if err != nil || !ok {
-		return "", "", false, err
+		return "", "", false, writefail.At(writefail.StepStore, err) // nil when it is only not kept
 	}
 	var req sendRequest
 	if o.Kind != outMessage || json.Unmarshal(o.Request, &req) != nil {
@@ -269,16 +271,16 @@ func (m *Messenger) repeatTo(client, person string) (id, chat string, done bool,
 func (m *Messenger) deliverNew(id string, o store.Outgoing, req sendRequest) {
 	fbid, err := strconv.ParseInt(req.Person, 10, 64)
 	if err != nil || fbid <= 0 || req.Text == "" || m.newChats == nil {
-		m.fail(id, wire.Internal)
+		m.fail(id, wire.Internal, writefail.StepStore, nil)
 		return
 	}
 	gen, w := m.writer()
 	if w == nil {
-		m.fail(id, wire.Refused) // never asked
+		m.fail(id, wire.Refused, writefail.StepWriter, nil) // never asked
 		return
 	}
 	if !m.encryptedLive() {
-		m.fail(id, wire.NotConnected) // encrypted or not sent: nothing asked
+		m.fail(id, wire.NotConnected, writefail.StepGate, nil) // encrypted or not sent: nothing asked
 		return
 	}
 	if _, ok := m.askNewChat(id, gen, w, &socket.CreateThreadTask{ThreadFBID: fbid, SyncGroup: 1}); !ok {
@@ -312,7 +314,7 @@ func (m *Messenger) deliverNew(id string, o store.Outgoing, req sendRequest) {
 		m.diagLine("new chat: " + strconv.Itoa(len(skipped)) + " follow-up tasks not asked: " + strings.Join(skipped, "; "))
 	}
 	if !m.encryptedLive() {
-		m.fail(id, wire.NotConnected) // the encrypted side went while the thread was made: nothing sent
+		m.fail(id, wire.NotConnected, writefail.StepGate, nil) // the encrypted side went while the thread was made: nothing sent
 		return
 	}
 
@@ -320,7 +322,7 @@ func (m *Messenger) deliverNew(id string, o store.Outgoing, req sendRequest) {
 	s := &sender{m: m, gen: gen, w: w, o: o, req: req, p: progressOf(o), jid: jid}
 	app, err := s.content(false)
 	if err != nil {
-		m.fail(id, wire.Internal)
+		m.fail(id, wire.Internal, writefail.StepSend, err)
 		return
 	}
 	ctx, cancel := m.writeCtx()
@@ -341,14 +343,15 @@ func (m *Messenger) deliverNew(id string, o store.Outgoing, req sendRequest) {
 			// answers after the frame went out (a cut connection's
 			// retryFrame finding no socket once its reconnect wait ends), so
 			// for this first message it never proves nothing left.
+			m.noteUnclear(id, writefail.StepSend, err)
 			m.forget(id)
 		case ran && notReached(raw):
-			m.fail(id, wire.NotConnected)
+			m.fail(id, wire.NotConnected, writefail.StepSend, err)
 		default:
 			if ran && !pushback(raw) {
 				m.newChats.Hold(wire.Refused)
 			}
-			m.fail(id, wire.Refused)
+			m.fail(id, wire.Refused, writefail.StepSend, err)
 		}
 		return
 	}
@@ -382,15 +385,29 @@ func (m *Messenger) askNewChat(id string, gen int, w msgrWriter, task socket.Tas
 	}
 	switch {
 	case err != nil && ran && notReached(raw):
-		m.fail(id, wire.NotConnected)
+		m.fail(id, wire.NotConnected, writefail.StepCreate, err)
 		return nil, false
 	case err == nil || ran && !pushback(raw):
 		// Meta said no (an error answer, or an error row), or an answer
 		// that may have made the thread: nothing is sent into it.
 		m.newChats.Hold(wire.Refused)
 	}
-	m.fail(id, wire.Refused)
+	m.fail(id, wire.Refused, writefail.StepCreate, cmp.Or(err, issueError(resp)))
 	return nil, false
+}
+
+// issueError is the first error row of a task's answer, by its code; nil
+// for none.
+func issueError(resp *table.LSTable) error {
+	if resp == nil {
+		return nil
+	}
+	for _, e := range resp.LSIssueNewError {
+		if e != nil {
+			return taskRefused{code: e.ErrorCode}
+		}
+	}
+	return nil
 }
 
 // pushback reports whether a client error is Meta pushing back, which

@@ -11,6 +11,7 @@ import (
 	"github.com/matwhiting/pllum-connect/internal/network"
 	"github.com/matwhiting/pllum-connect/internal/store"
 	"github.com/matwhiting/pllum-connect/internal/wire"
+	"github.com/matwhiting/pllum-connect/internal/writefail"
 )
 
 // New chats: a one-to-one started with his first message, only with
@@ -80,53 +81,53 @@ func (l *LinkedIn) heldOneToOne(person string) (string, bool, error) {
 // the store holds the chat, else "".
 func (l *LinkedIn) SendTo(ctx context.Context, m network.Outgoing) (string, string, error) {
 	if l.newChats == nil {
-		return "", "", errUnsupported
+		return "", "", writefail.At(writefail.StepRequest, errUnsupported)
 	}
 	if m.To == nil || m.ChatID != "" {
-		return "", "", errBadRequest
+		return "", "", writefail.At(writefail.StepRequest, errBadRequest)
 	}
 	person, err := memberOf(*m.To)
 	if err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepRequest, err)
 	}
 	l.ncmu.Lock()
 	defer l.ncmu.Unlock()
 	if id, chat, done, err := l.repeatTo(m.ClientID, person); err != nil || done {
-		return id, chat, err
+		return id, chat, writefail.At(writefail.StepRequest, err)
 	}
 	if _, _, err := l.writeGate(); err != nil {
-		return "", "", err // never during a pause
+		return "", "", writefail.At(writefail.StepGate, err) // never during a pause
 	}
 	if m.Text == "" || m.File != "" || m.ReplyTo != "" {
-		return "", "", errBadRequest // a new chat's first message is text
+		return "", "", writefail.At(writefail.StepRequest, errBadRequest) // a new chat's first message is text
 	}
 	if person == l.self() {
-		return "", "", errBadRequest
+		return "", "", writefail.At(writefail.StepRequest, errBadRequest)
 	}
 	if chat, ok, err := l.heldOneToOne(person); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepStore, err)
 	} else if ok {
 		m.ChatID, m.To = chat, nil
 		id, err := l.Send(ctx, m)
 		return id, chat, err
 	}
 	if _, ok := l.st.KnownParticipant(Name, person); !ok {
-		return "", "", errNotFound // no listing named them: nothing is asked
+		return "", "", writefail.At(writefail.StepLookup, errNotFound) // no listing named them: nothing is asked
 	}
 	if m.ClientID != "" {
 		if _, used, err := l.st.OutgoingClient(Name, m.ClientID); err != nil {
-			return "", "", err
+			return "", "", writefail.At(writefail.StepStore, err)
 		} else if used {
-			return "", "", errBadRequest // the key names an ordinary send elsewhere
+			return "", "", writefail.At(writefail.StepRequest, errBadRequest) // the key names an ordinary send elsewhere
 		}
 	}
 	if err := l.newChats.Take(); err != nil {
-		return "", "", err
+		return "", "", writefail.At(writefail.StepGate, err)
 	}
 	req := sendRequest{Text: m.Text, OriginToken: uuid.NewString(), NewChat: true, Person: person}
 	body, err := json.Marshal(req)
 	if err != nil {
-		return "", "", errInternal
+		return "", "", writefail.At(writefail.StepStore, errInternal)
 	}
 	id := pendingPrefix + req.OriginToken
 	// No chat row yet: it is stored once LinkedIn answers with the message.
@@ -136,7 +137,7 @@ func (l *LinkedIn) SendTo(ctx context.Context, m network.Outgoing) (string, stri
 		if rid, chat, done, rerr := l.repeatTo(m.ClientID, person); rerr == nil && done {
 			return rid, chat, nil // another call with this key kept it first
 		}
-		return "", "", err
+		return "", "", writefail.At(writefail.StepStore, err)
 	}
 	l.outbox.Enqueue(id)
 	return id, "", nil
@@ -153,7 +154,7 @@ func (l *LinkedIn) repeatTo(client, person string) (id, chat string, done bool, 
 	}
 	o, ok, err := l.st.OutgoingClient(Name, client)
 	if err != nil || !ok {
-		return "", "", false, err
+		return "", "", false, writefail.At(writefail.StepStore, err) // nil when it is only not kept
 	}
 	var req sendRequest
 	if o.Kind != outMessage || json.Unmarshal(o.Request, &req) != nil {
@@ -175,7 +176,7 @@ func (l *LinkedIn) repeatTo(client, person string) (id, chat string, done bool, 
 // patched NewChat, asked once.
 func (l *LinkedIn) deliverNew(base context.Context, id string, o store.Outgoing, req sendRequest) {
 	if req.Text == "" || req.Person == "" || l.newChats == nil {
-		l.fail(id, wire.Internal)
+		l.fail(id, wire.Internal, writefail.StepStore, nil)
 		return
 	}
 	gen, cli := l.running()
@@ -184,7 +185,7 @@ func (l *LinkedIn) deliverNew(base context.Context, id string, o store.Outgoing,
 		if _, blocked := l.pause.blocked(); blocked {
 			kind = wire.RateLimited
 		}
-		l.fail(id, kind)
+		l.fail(id, kind, writefail.StepWriter, nil)
 		return
 	}
 	ctx, cancel := writeCtx(base)
@@ -198,18 +199,19 @@ func (l *LinkedIn) deliverNew(base context.Context, id string, o store.Outgoing,
 	switch {
 	case err == nil:
 	case !ran:
-		l.fail(id, wire.KindOf(err)) // never asked: a pause, or the run ended
+		l.fail(id, wire.KindOf(err), askedStep(writefail.StepCreate, ran, err), err) // never asked: a pause, or the run ended
 		return
 	case wire.KindOf(err) == wire.RateLimited:
-		l.fail(id, wire.RateLimited) // LinkedIn pushed back: the pause has begun, and held new chats
+		l.fail(id, wire.RateLimited, writefail.StepCreate, raw) // LinkedIn pushed back: the pause has begun, and held new chats
 		return
 	case refusedStatus(raw):
 		l.newChats.Hold(wire.Refused)
-		l.fail(id, wire.Refused)
+		l.fail(id, wire.Refused, writefail.StepCreate, raw)
 		return
 	default:
 		// It may have reached LinkedIn: never asked again.
 		_ = l.st.SetOutgoingState(Name, id, store.OutUnknown, "")
+		l.noteUnclear(id, writefail.StepCreate, raw)
 		return
 	}
 	chat := ""

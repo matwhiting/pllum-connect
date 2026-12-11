@@ -27,6 +27,7 @@ import (
 	"github.com/matwhiting/pllum-connect/internal/network"
 	"github.com/matwhiting/pllum-connect/internal/store"
 	"github.com/matwhiting/pllum-connect/internal/wire"
+	"github.com/matwhiting/pllum-connect/internal/writefail"
 )
 
 // waWriter is every write the adapter makes to WhatsApp, with the two calls
@@ -193,19 +194,19 @@ func (w *WhatsApp) send(ctx context.Context, m network.Outgoing, toGroup bool) (
 	if m.ClientID != "" {
 		if chat, ok := w.st.ChatFor(Name, m.ChatID); ok {
 			if id, held, err := w.sentFor(m.ClientID, chat); err != nil || held {
-				return id, err
+				return id, writefail.At(writefail.StepStore, err)
 			}
 		}
 	}
 	if err := w.writeGate(); err != nil && err != errOffline {
-		return "", err
+		return "", writefail.At(writefail.StepGate, err)
 	}
 	if m.Text == "" && m.File == "" {
-		return "", errBadRequest
+		return "", writefail.At(writefail.StepRequest, errBadRequest)
 	}
 	chat, _, err := w.writableChat(m.ChatID)
 	if err != nil {
-		return "", err
+		return "", writefail.At(writefail.StepChat, err)
 	}
 	req := sendRequest{Text: m.Text, ReplyTo: m.ReplyTo, Kind: "text", ToGroup: toGroup}
 	if m.File != "" {
@@ -215,17 +216,17 @@ func (w *WhatsApp) send(ctx context.Context, m network.Outgoing, toGroup bool) (
 		}
 		kind, mimetype, err := fileKind(m.File, name)
 		if err != nil {
-			return "", err
+			return "", writefail.At(writefail.StepFile, err)
 		}
 		req.File, req.FileName, req.Kind, req.Mimetype = m.File, name, kind, mimetype
 	}
 	body, err := json.Marshal(req)
 	if err != nil {
-		return "", errInternal
+		return "", writefail.At(writefail.StepStore, errInternal)
 	}
 	cli := w.client()
 	if cli == nil {
-		return "", errNotConnected
+		return "", writefail.At(writefail.StepWriter, errNotConnected)
 	}
 	now := w.clock.Now()
 	id := cli.GenerateMessageID()
@@ -234,7 +235,7 @@ func (w *WhatsApp) send(ctx context.Context, m network.Outgoing, toGroup bool) (
 		if raced, held, rerr := w.sentFor(m.ClientID, chat); rerr == nil && held {
 			return raced, nil // another call with this key kept it first, and sends it
 		}
-		return "", err
+		return "", writefail.At(writefail.StepStore, err)
 	}
 	w.enqueue(sendJob{id: id, madeMs: now.UnixMilli(), deadline: now.Add(sendWait)})
 	return id, nil
@@ -262,7 +263,7 @@ func (w *WhatsApp) sentFor(client, chat string) (string, bool, error) {
 		return "", false, err
 	}
 	if o.ChatID != chat || o.Kind != outMessage {
-		return "", false, errBadRequest
+		return "", false, writefail.At(writefail.StepRequest, errBadRequest)
 	}
 	return o.ID, true, nil
 }
@@ -437,14 +438,9 @@ func (w *WhatsApp) expire() time.Time {
 	w.queue = keep
 	w.smu.Unlock()
 	for _, id := range gone {
-		w.fail(id, wire.Offline)
+		w.fail(id, wire.Offline, writefail.StepGate, nil) // still offline when its minute ran out
 	}
 	return next
-}
-
-// fail marks a send failed with kind.
-func (w *WhatsApp) fail(id string, kind wire.Kind) {
-	_ = w.st.SetOutgoingState(Name, id, store.OutFailed, string(kind))
 }
 
 // deliver sends one waiting send, if it is still sending.
@@ -453,7 +449,11 @@ func (w *WhatsApp) deliver(ctx context.Context, j sendJob) {
 	if err != nil || !ok || o.State != store.OutSending {
 		return
 	}
-	_ = w.attempt(ctx, o, j.resend)
+	// Nothing waits on the answer: a try that did not go writes its line
+	// here (one left sending, to go again, as unclear).
+	if err := w.attempt(ctx, o, j.resend); err != nil && err != errInFlight {
+		w.failures().Record(w.clock.Now(), writeOf(o), err)
+	}
 }
 
 // attempt tries one send, never two of the same at once. A send left
@@ -464,7 +464,7 @@ func (w *WhatsApp) attempt(ctx context.Context, o store.Outgoing, resend bool) e
 	w.smu.Lock()
 	if w.inflight[o.ID] {
 		w.smu.Unlock()
-		return errUnclear
+		return errInFlight
 	}
 	w.inflight[o.ID] = true
 	w.smu.Unlock()
@@ -500,13 +500,13 @@ func (w *WhatsApp) attempt(ctx context.Context, o store.Outgoing, resend bool) e
 func (w *WhatsApp) sendOut(ctx context.Context, o store.Outgoing, resend bool) error {
 	cli := w.client()
 	if cli == nil {
-		return errUnclear
+		return writefail.At(writefail.StepWriter, errUnclear)
 	}
 	mayHaveGone := resend && len(o.Message) > 0
 	var req sendRequest
 	if err := json.Unmarshal(o.Request, &req); err != nil {
-		w.fail(o.ID, wire.Internal)
-		return errInternal
+		w.failRow(o.ID, wire.Internal, writefail.StepStore)
+		return writefail.At(writefail.StepStore, errInternal)
 	}
 	if req.Group != nil && strings.HasPrefix(o.ChatID, newGroupPrefix) {
 		// A new group: made first (once), then the message goes into it.
@@ -517,46 +517,47 @@ func (w *WhatsApp) sendOut(ctx context.Context, o store.Outgoing, resend bool) e
 	}
 	jid, err := types.ParseJID(o.ChatID)
 	if err != nil {
-		w.fail(o.ID, wire.NotOnNetwork)
-		return errNotOnNetwork
+		w.failRow(o.ID, wire.NotOnNetwork, writefail.StepChat)
+		return writefail.At(writefail.StepChat, errNotOnNetwork)
 	}
 	if req.NewChat && len(o.Message) == 0 && w.newChats.Held() {
 		// A new chat held since it was kept (another was refused): nothing
 		// sent, its count given back.
 		w.newChats.Give()
-		w.fail(o.ID, wire.NewChatHold)
-		return &wire.Error{Kind: wire.NewChatHold}
+		w.failRow(o.ID, wire.NewChatHold, writefail.StepGate)
+		return writefail.At(writefail.StepGate, &wire.Error{Kind: wire.NewChatHold})
 	}
 	var m *waE2E.Message
 	var file []byte // the photo uploaded, kept so his own photo opens at once
 	if len(o.Message) > 0 {
 		m = &waE2E.Message{}
 		if err := proto.Unmarshal(o.Message, m); err != nil {
-			w.fail(o.ID, wire.Internal)
-			return errInternal
+			w.failRow(o.ID, wire.Internal, writefail.StepStore)
+			return writefail.At(writefail.StepStore, errInternal)
 		}
 	} else {
 		if m, file, err = w.build(ctx, cli, o.ChatID, req); err != nil {
 			if err == errNotFound || err == errTooLarge {
-				w.fail(o.ID, wire.KindOf(err))
-				return err
+				w.failRow(o.ID, wire.KindOf(err), writefail.StepFile)
+				return writefail.At(writefail.StepFile, err)
 			}
-			return errUnclear // nothing sent; built (and uploaded) again next time
+			// nothing sent; built (and uploaded) again next time
+			return writefail.At(writefail.StepUpload, err)
 		}
 		b, err := proto.Marshal(m)
 		if err != nil {
-			w.fail(o.ID, wire.Internal)
-			return errInternal
+			w.failRow(o.ID, wire.Internal, writefail.StepStore)
+			return writefail.At(writefail.StepStore, errInternal)
 		}
 		if err := w.st.SetOutgoingMessage(Name, o.ID, b); err != nil {
-			return errUnclear // nothing sent
+			return stepErr(writefail.StepStore, errUnclear, err) // nothing sent
 		}
 	}
 
 	resp, err := cli.SendMessage(ctx, jid, m, whatsmeow.SendRequestExtra{ID: o.ID})
 	if err != nil {
 		if !serverRefused(err) {
-			return errUnclear
+			return stepErr(writefail.StepSend, errUnclear, err)
 		}
 		kind := wire.Refused
 		if mayHaveGone {
@@ -577,8 +578,8 @@ func (w *WhatsApp) sendOut(ctx context.Context, o store.Outgoing, resend bool) e
 			// groups a day too; the group stays, for a send into it.
 			w.newChats.Hold(wire.Refused)
 		}
-		w.fail(o.ID, kind)
-		return &wire.Error{Kind: kind}
+		w.failRow(o.ID, kind, writefail.StepSend)
+		return stepErr(writefail.StepSend, &wire.Error{Kind: kind}, err)
 	}
 
 	ts := resp.Timestamp
@@ -589,7 +590,7 @@ func (w *WhatsApp) sendOut(ctx context.Context, o store.Outgoing, resend bool) e
 		// Accepted: only now is the new chat stored, so none is ever empty
 		// (a new group is stored once made; this only makes sure).
 		if err := w.ensureChat(o.ChatID, jid); err != nil {
-			return errUnclear // sent, not stored: as a line not stored, below
+			return stepErr(writefail.StepStore, errUnclear, err) // sent, not stored: as a line not stored, below
 		}
 	}
 	if o.Kind == outReaction {
@@ -599,10 +600,10 @@ func (w *WhatsApp) sendOut(ctx context.Context, o store.Outgoing, resend bool) e
 		_, err = w.st.PutMessage(Name, w.sentLine(o, req, m, ts))
 	}
 	if err != nil {
-		return errUnclear // sent, not stored: it stays sending, and the resend is kept once
+		return stepErr(writefail.StepStore, errUnclear, err) // sent, not stored: it stays sending, and the resend is kept once
 	}
 	if err := w.st.SetOutgoingState(Name, o.ID, store.OutSent, ""); err != nil {
-		return errUnclear
+		return stepErr(writefail.StepStore, errUnclear, err)
 	}
 	if file != nil && req.Kind == "photo" {
 		w.media.Keep(Name, o.ChatID, o.ID, file)
@@ -638,7 +639,7 @@ func (w *WhatsApp) build(ctx context.Context, cli waClient, chat string, req sen
 	}
 	up, err := cli.Upload(ctx, data, kind)
 	if err != nil {
-		return nil, nil, errUnclear
+		return nil, nil, writefail.Caused(errUnclear, err)
 	}
 	var caption *string
 	if req.Text != "" {
@@ -746,7 +747,7 @@ func (w *WhatsApp) SendState(messageID string) network.SendState {
 	case store.OutSent:
 		st.State = network.SendSent
 	case store.OutFailed:
-		st.State, st.Kind = network.SendFailed, wire.Kind(o.Fail)
+		st.State, st.Kind, st.FailStep = network.SendFailed, wire.Kind(o.Fail), o.FailStep
 	case store.OutUnknown:
 		st.State = network.SendUnknown
 	}
@@ -770,42 +771,42 @@ func (w *WhatsApp) SendState(messageID string) network.SendState {
 func (w *WhatsApp) React(ctx context.Context, chatID, messageID, emoji, transactionID string) error {
 	gate := w.writeGate()
 	if gate != nil && gate != errOffline {
-		return gate
+		return writefail.At(writefail.StepGate, gate)
 	}
 	if strings.HasPrefix(messageID, "beeper:") {
-		return errNotOnNetwork
+		return writefail.At(writefail.StepChat, errNotOnNetwork)
 	}
 	chat, jid, err := w.writableChat(chatID)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepChat, err)
 	}
 	prev, held, err := w.st.OutgoingTxn(Name, transactionID)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	if held && prev.State != store.OutFailed {
 		return nil
 	}
 	target, ok, err := w.st.Line(Name, chat, messageID)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	if !ok {
-		return errNotFound
+		return writefail.At(writefail.StepChat, errNotFound)
 	}
 	if gate != nil {
-		return gate
+		return writefail.At(writefail.StepGate, gate)
 	}
 	if held {
 		// Refused before it went: the same reaction, under the same ID.
 		if err := w.st.SetOutgoingState(Name, prev.ID, store.OutSending, ""); err != nil {
-			return err
+			return writefail.At(writefail.StepStore, err)
 		}
 		return w.attempt(w.bg(), prev, false)
 	}
 	cli := w.client()
 	if cli == nil {
-		return errNotConnected
+		return writefail.At(writefail.StepWriter, errNotConnected)
 	}
 	sender := types.EmptyJID
 	if target.FromMe {
@@ -815,11 +816,11 @@ func (w *WhatsApp) React(ctx context.Context, chatID, messageID, emoji, transact
 	}
 	msg, err := proto.Marshal(cli.BuildReaction(jid, sender, messageID, emoji))
 	if err != nil {
-		return errInternal
+		return writefail.At(writefail.StepStore, errInternal)
 	}
 	req, err := json.Marshal(sendRequest{Target: messageID, Emoji: emoji})
 	if err != nil {
-		return errInternal
+		return writefail.At(writefail.StepStore, errInternal)
 	}
 	o := store.Outgoing{ID: cli.GenerateMessageID(), ChatID: chat, Kind: outReaction, Txn: transactionID,
 		MadeMs: w.clock.Now().UnixMilli(), Request: req, Message: msg}
@@ -827,7 +828,7 @@ func (w *WhatsApp) React(ctx context.Context, chatID, messageID, emoji, transact
 		if _, raced, _ := w.st.OutgoingTxn(Name, transactionID); raced {
 			return nil // another call with this transaction kept it first, and sends it
 		}
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	return w.attempt(w.bg(), o, false)
 }
@@ -837,11 +838,11 @@ func (w *WhatsApp) React(ctx context.Context, chatID, messageID, emoji, transact
 // sender, then moves his read marker there. Nothing newer is marked.
 func (w *WhatsApp) MarkRead(ctx context.Context, chatID, through string) error {
 	if err := w.writeGate(); err != nil {
-		return err
+		return writefail.At(writefail.StepGate, err)
 	}
 	chat, jid, err := w.writableChat(chatID)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepChat, err)
 	}
 	var upTo store.Line
 	var ok bool
@@ -853,15 +854,15 @@ func (w *WhatsApp) MarkRead(ctx context.Context, chatID, through string) error {
 	} else {
 		upTo, ok, err = w.st.Line(Name, chat, through)
 		if err == nil && !ok {
-			return errNotFound
+			return writefail.At(writefail.StepChat, errNotFound)
 		}
 	}
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	lines, err := w.st.Unread(Name, chat, upTo.TimeMs)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	var senders []string
 	ids := map[string][]types.MessageID{}
@@ -876,18 +877,18 @@ func (w *WhatsApp) MarkRead(ctx context.Context, chatID, through string) error {
 	}
 	cli := w.client()
 	if cli == nil {
-		return errNotConnected
+		return writefail.At(writefail.StepWriter, errNotConnected)
 	}
 	now := w.clock.Now()
 	for _, s := range senders {
 		sender, _ := types.ParseJID(s)
 		if err := cli.MarkRead(w.bg(), ids[s], now, jid, sender); err != nil {
-			return writeErr(err)
+			return stepErr(writefail.StepSend, writeErr(err), err)
 		}
 	}
 	ms := upTo.TimeMs
 	if err := w.st.PutChat(Name, store.ChatInfo{ID: chat, ReadThroughMs: &ms, ReadForwardOnly: true}); err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	w.changed()
 	return nil
@@ -897,22 +898,22 @@ func (w *WhatsApp) MarkRead(ctx context.Context, chatID, through string) error {
 // its last line), and shows its newest incoming line unread.
 func (w *WhatsApp) MarkUnread(ctx context.Context, chatID string) error {
 	if err := w.writeGate(); err != nil {
-		return err
+		return writefail.At(writefail.StepGate, err)
 	}
 	chat, jid, err := w.writableChat(chatID)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepChat, err)
 	}
 	c, ok, err := w.st.Chat(Name, chat)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	if !ok || c.LastMessageID == "" {
 		return nil // nothing to mark
 	}
 	last, ok, err := w.st.Line(Name, chat, c.LastMessageID)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	if !ok {
 		return nil
@@ -926,16 +927,16 @@ func (w *WhatsApp) MarkUnread(ctx context.Context, chatID string) error {
 	}
 	cli := w.client()
 	if cli == nil {
-		return errNotConnected
+		return writefail.At(writefail.StepWriter, errNotConnected)
 	}
 	patch := appstate.BuildMarkChatAsRead(jid, false, time.UnixMilli(last.TimeMs), key)
 	if err := cli.SendAppState(w.bg(), patch); err != nil {
-		return writeErr(err)
+		return stepErr(writefail.StepSend, writeErr(err), err)
 	}
 	if in, ok, err := w.st.NewestIncoming(Name, chat); err == nil && ok {
 		before := in.TimeMs - 1
 		if err := w.st.PutChat(Name, store.ChatInfo{ID: chat, ReadThroughMs: &before}); err != nil {
-			return err
+			return writefail.At(writefail.StepStore, err)
 		}
 	}
 	w.changed()
@@ -945,21 +946,21 @@ func (w *WhatsApp) MarkUnread(ctx context.Context, chatID string) error {
 // SetMuted mutes the chat for ever, or unmutes it.
 func (w *WhatsApp) SetMuted(ctx context.Context, chatID string, muted bool) error {
 	if err := w.writeGate(); err != nil {
-		return err
+		return writefail.At(writefail.StepGate, err)
 	}
 	chat, jid, err := w.writableChat(chatID)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepChat, err)
 	}
 	cli := w.client()
 	if cli == nil {
-		return errNotConnected
+		return writefail.At(writefail.StepWriter, errNotConnected)
 	}
 	if err := cli.SendAppState(w.bg(), appstate.BuildMute(jid, muted, 0)); err != nil {
-		return writeErr(err)
+		return stepErr(writefail.StepSend, writeErr(err), err)
 	}
 	if err := w.st.PutChat(Name, store.ChatInfo{ID: chat, Muted: &muted}); err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	w.armMuteTimer() // a mute for ever or an unmute leaves no end to wait for
 	w.changed()
@@ -1045,6 +1046,6 @@ func (w *WhatsApp) failWaiting() {
 		if len(o.Message) > 0 {
 			kind = wire.Unclear
 		}
-		w.fail(o.ID, kind)
+		w.fail(o.ID, kind, writefail.StepStopped, nil) // he signed out before it went
 	}
 }

@@ -92,6 +92,7 @@ type fakeClient struct {
 	logouts     int
 	uploadErr   error // when set, Upload fails with it
 	logoutErr   error // when set, Logout fails with it (after deleting, for whatsmeow's store-delete failure)
+	appStateErr error // when set, SendAppState fails with it
 
 	// IsOnWhatsApp: the numbers (digits) on WhatsApp, and every call's numbers.
 	onWhatsApp map[string]bool
@@ -249,7 +250,7 @@ func (f *fakeClient) SendAppState(ctx context.Context, patch appstate.PatchInfo)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.patches = append(f.patches, patch)
-	return nil
+	return f.appStateErr
 }
 
 // Download gives the file filed under the part's direct path, else 404.

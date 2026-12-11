@@ -21,6 +21,7 @@ import (
 	"github.com/matwhiting/pllum-connect/internal/network"
 	"github.com/matwhiting/pllum-connect/internal/store"
 	"github.com/matwhiting/pllum-connect/internal/wire"
+	"github.com/matwhiting/pllum-connect/internal/writefail"
 )
 
 // LinkedIn's writes: a send (with its upload), a reaction, a mark read or
@@ -207,7 +208,7 @@ func (l *LinkedIn) send(ctx context.Context, m network.Outgoing, members []strin
 		if chat, ok := l.st.ChatFor(Name, m.ChatID); ok {
 			o, held, err := l.keyed(m.ClientID, chat)
 			if err != nil {
-				return "", err
+				return "", writefail.At(writefail.StepStore, err)
 			}
 			if held {
 				return o.ID, nil
@@ -215,14 +216,14 @@ func (l *LinkedIn) send(ctx context.Context, m network.Outgoing, members []strin
 		}
 	}
 	if _, _, err := l.writeGate(); err != nil {
-		return "", err
+		return "", writefail.At(writefail.StepGate, err)
 	}
 	if m.Text == "" && m.File == "" {
-		return "", errBadRequest
+		return "", writefail.At(writefail.StepRequest, errBadRequest)
 	}
 	chat, err := l.writableChat(m.ChatID)
 	if err != nil {
-		return "", err
+		return "", writefail.At(writefail.StepChat, err)
 	}
 	req := sendRequest{Text: m.Text, OriginToken: uuid.NewString(), Members: members}
 	if strings.HasPrefix(m.ReplyTo, linePrefix) {
@@ -232,12 +233,12 @@ func (l *LinkedIn) send(ctx context.Context, m network.Outgoing, members []strin
 		req.File = m.File
 		req.FileName = cmp.Or(m.FileName, filepath.Base(m.File))
 		if req.ContentType, err = fileType(m.File, req.FileName); err != nil {
-			return "", err
+			return "", writefail.At(writefail.StepFile, err)
 		}
 	}
 	body, err := json.Marshal(req)
 	if err != nil {
-		return "", errInternal
+		return "", writefail.At(writefail.StepStore, errInternal)
 	}
 	id := pendingPrefix + req.OriginToken
 	if err := l.st.PutOutgoing(Name, store.Outgoing{ID: id, ChatID: chat, Kind: outMessage, Client: m.ClientID,
@@ -245,7 +246,7 @@ func (l *LinkedIn) send(ctx context.Context, m network.Outgoing, members []strin
 		if raced, held, rerr := l.keyed(m.ClientID, chat); rerr == nil && held {
 			return raced.ID, nil // another call with this key kept it first, and sends it
 		}
-		return "", err
+		return "", writefail.At(writefail.StepStore, err)
 	}
 	l.outbox.Enqueue(id)
 	return id, nil
@@ -263,7 +264,7 @@ func (l *LinkedIn) keyed(client, chat string) (store.Outgoing, bool, error) {
 		return store.Outgoing{}, false, err
 	}
 	if o.ChatID != chat || o.Kind != outMessage {
-		return store.Outgoing{}, false, errBadRequest
+		return store.Outgoing{}, false, writefail.At(writefail.StepRequest, errBadRequest)
 	}
 	return o, true, nil
 }
@@ -292,7 +293,7 @@ func (l *LinkedIn) SendState(messageID string) network.SendState {
 	case store.OutSent:
 		st.State = network.SendSent
 	case store.OutFailed:
-		st.State, st.Kind = network.SendFailed, wire.Kind(o.Fail)
+		st.State, st.Kind, st.FailStep = network.SendFailed, wire.Kind(o.Fail), o.FailStep
 	case store.OutSending:
 		st.State = network.SendSending
 	}
@@ -318,7 +319,7 @@ func (l *LinkedIn) forgetCutOff() {
 	}
 	for _, o := range rows {
 		if neverAskedGroup(o) {
-			l.fail(o.ID, wire.NotConnected)
+			l.fail(o.ID, wire.NotConnected, writefail.StepStopped, nil)
 			continue
 		}
 		_ = l.st.SetOutgoingState(Name, o.ID, store.OutUnknown, "")
@@ -404,11 +405,6 @@ func (l *LinkedIn) beginSends() (context.Context, bool) {
 	return l.ctx, ok
 }
 
-// fail marks a write failed with kind.
-func (l *LinkedIn) fail(id string, kind wire.Kind) {
-	_ = l.st.SetOutgoingState(Name, id, store.OutFailed, string(kind))
-}
-
 // settle marks a write sent, keeping the ID of the line it became.
 func (l *LinkedIn) settle(id, lineID string) {
 	if lineID != "" {
@@ -433,7 +429,7 @@ func (l *LinkedIn) deliver(base context.Context, id string) {
 	}
 	var req sendRequest
 	if json.Unmarshal(o.Request, &req) != nil || req.OriginToken == "" {
-		l.fail(id, wire.Internal)
+		l.fail(id, wire.Internal, writefail.StepStore, nil)
 		return
 	}
 	if req.NewChat {
@@ -450,7 +446,7 @@ func (l *LinkedIn) deliver(base context.Context, id string) {
 		if _, blocked := l.pause.blocked(); blocked {
 			kind = wire.RateLimited
 		}
-		l.fail(id, kind)
+		l.fail(id, kind, writefail.StepWriter, nil)
 		return
 	}
 	ctx, cancel := writeCtx(base)
@@ -460,7 +456,7 @@ func (l *LinkedIn) deliver(base context.Context, id string) {
 	var data []byte
 	if req.File != "" {
 		if data, err = readSendFile(req.File); err != nil {
-			l.fail(id, wire.KindOf(err))
+			l.fail(id, wire.KindOf(err), writefail.StepFile, err)
 			return
 		}
 		var asset linkedingo.URN
@@ -469,11 +465,11 @@ func (l *LinkedIn) deliver(base context.Context, id string) {
 			return err
 		})
 		if err != nil {
-			l.fail(id, failKind(ran, raw, err)) // an upload is not a message: nothing was sent
+			l.fail(id, failKind(ran, raw, err), askedStep(writefail.StepUpload, ran, err), causeOf(ran, raw, err)) // an upload is not a message: nothing was sent
 			return
 		}
 		if asset.IsEmpty() {
-			l.fail(id, wire.Refused)
+			l.fail(id, wire.Refused, writefail.StepUpload, nil) // answered with no asset
 			return
 		}
 		rc = append(rc, linkedingo.SendRenderContent{File: &linkedingo.SendFile{
@@ -494,17 +490,18 @@ func (l *LinkedIn) deliver(base context.Context, id string) {
 	switch {
 	case err == nil:
 	case !ran:
-		l.fail(id, wire.KindOf(err)) // never asked: a pause, or the run ended
+		l.fail(id, wire.KindOf(err), askedStep(writefail.StepSend, ran, err), err) // never asked: a pause, or the run ended
 		return
 	case wire.KindOf(err) == wire.RateLimited:
-		l.fail(id, wire.RateLimited) // LinkedIn pushed back, and the pause has begun
+		l.fail(id, wire.RateLimited, writefail.StepSend, raw) // LinkedIn pushed back, and the pause has begun
 		return
 	case refusedStatus(raw):
-		l.fail(id, wire.Refused)
+		l.fail(id, wire.Refused, writefail.StepSend, raw)
 		return
 	default:
 		// It may have reached LinkedIn: never asked again.
 		_ = l.st.SetOutgoingState(Name, id, store.OutUnknown, "")
+		l.noteUnclear(id, writefail.StepSend, raw)
 		return
 	}
 	lineID := l.storeSent(o.ChatID, resp, req, data)
@@ -571,32 +568,32 @@ func (l *LinkedIn) storeSent(chat string, resp *linkedingo.MessageSentResponse, 
 func (l *LinkedIn) React(ctx context.Context, chatID, messageID, emoji, transactionID string) error {
 	gen, cli, err := l.writeGate()
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepGate, err)
 	}
 	if !strings.HasPrefix(messageID, linePrefix) {
-		return errNotOnNetwork
+		return writefail.At(writefail.StepChat, errNotOnNetwork)
 	}
 	chat, err := l.writableChat(chatID)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepChat, err)
 	}
 	prev, held, err := l.st.OutgoingTxn(Name, transactionID)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	if held && prev.State != store.OutFailed {
 		return nil
 	}
 	if _, ok, err := l.st.Line(Name, chat, messageID); err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	} else if !ok {
-		return errNotFound
+		return writefail.At(writefail.StepChat, errNotFound)
 	}
 	remove := emoji == ""
 	if remove {
 		own, ok, err := l.st.OwnReaction(Name, chat, messageID)
 		if err != nil {
-			return err
+			return writefail.At(writefail.StepStore, err)
 		}
 		if !ok {
 			return nil // he has none to remove
@@ -606,12 +603,12 @@ func (l *LinkedIn) React(ctx context.Context, chatID, messageID, emoji, transact
 	o := prev
 	if held {
 		if err := l.st.SetOutgoingState(Name, o.ID, store.OutSending, ""); err != nil {
-			return err
+			return writefail.At(writefail.StepStore, err)
 		}
 	} else {
 		body, err := json.Marshal(sendRequest{Target: messageID, Emoji: emoji})
 		if err != nil {
-			return errInternal
+			return writefail.At(writefail.StepStore, errInternal)
 		}
 		o = store.Outgoing{ID: reactionPrefix + uuid.NewString(), ChatID: chat, Kind: outReaction,
 			Txn: transactionID, MadeMs: l.clock.Now().UnixMilli(), Request: body}
@@ -619,7 +616,7 @@ func (l *LinkedIn) React(ctx context.Context, chatID, messageID, emoji, transact
 			if _, raced, _ := l.st.OutgoingTxn(Name, transactionID); raced {
 				return nil // another call with this transaction kept it first, and sends it
 			}
-			return err
+			return writefail.At(writefail.StepStore, err)
 		}
 	}
 	wctx, cancel := writeCtx(ctx)
@@ -632,9 +629,9 @@ func (l *LinkedIn) React(ctx context.Context, chatID, messageID, emoji, transact
 		return cli.SendReaction(ctx, target, emoji)
 	})
 	if err != nil {
-		kind := failKind(ran, raw, err)
-		l.fail(o.ID, kind)
-		return &wire.Error{Kind: kind}
+		kind, step := failKind(ran, raw, err), askedStep(writefail.StepSend, ran, err)
+		l.failRow(o.ID, kind, step)
+		return writefail.At(step, writefail.Caused(&wire.Error{Kind: kind}, causeOf(ran, raw, err)))
 	}
 	// Removed: the count's own update, if others reacted the same, puts it
 	// back without him.
@@ -651,24 +648,24 @@ func (l *LinkedIn) React(ctx context.Context, chatID, messageID, emoji, transact
 func (l *LinkedIn) MarkRead(ctx context.Context, chatID, through string) error {
 	gen, cli, err := l.writeGate()
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepGate, err)
 	}
 	chat, err := l.writableChat(chatID)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepChat, err)
 	}
 	newest, hasNewest, err := l.st.NewestIncoming(Name, chat)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	upTo, have := newest, hasNewest
 	if through != "" {
 		line, ok, err := l.st.Line(Name, chat, through)
 		if err != nil {
-			return err
+			return writefail.At(writefail.StepStore, err)
 		}
 		if !ok {
-			return errNotFound
+			return writefail.At(writefail.StepChat, errNotFound)
 		}
 		if hasNewest && newest.TimeMs > line.TimeMs {
 			return nil // marking the chat would mark the newer line read too
@@ -681,12 +678,12 @@ func (l *LinkedIn) MarkRead(ctx context.Context, chatID, through string) error {
 		_, err := cli.MarkConversationRead(ctx, linkedingo.NewURN(chat))
 		return err
 	}); err != nil {
-		return writeErr(ran, raw, err)
+		return stepErr(writefail.StepSend, ran, raw, err)
 	}
 	if have && upTo.TimeMs > 0 {
 		ms := upTo.TimeMs
 		if err := l.st.PutChat(Name, store.ChatInfo{ID: chat, ReadThroughMs: &ms, ReadForwardOnly: true}); err != nil {
-			return err
+			return writefail.At(writefail.StepStore, err)
 		}
 	}
 	l.changed()
@@ -698,11 +695,11 @@ func (l *LinkedIn) MarkRead(ctx context.Context, chatID, through string) error {
 func (l *LinkedIn) MarkUnread(ctx context.Context, chatID string) error {
 	gen, cli, err := l.writeGate()
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepGate, err)
 	}
 	chat, err := l.writableChat(chatID)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepChat, err)
 	}
 	wctx, cancel := writeCtx(ctx)
 	defer cancel()
@@ -710,12 +707,12 @@ func (l *LinkedIn) MarkUnread(ctx context.Context, chatID string) error {
 		_, err := cli.MarkConversationUnread(ctx, linkedingo.NewURN(chat))
 		return err
 	}); err != nil {
-		return writeErr(ran, raw, err)
+		return stepErr(writefail.StepSend, ran, raw, err)
 	}
 	if in, ok, err := l.st.NewestIncoming(Name, chat); err == nil && ok {
 		before := in.TimeMs - 1
 		if err := l.st.PutChat(Name, store.ChatInfo{ID: chat, ReadThroughMs: &before}); err != nil {
-			return err
+			return writefail.At(writefail.StepStore, err)
 		}
 	}
 	l.changed()
@@ -728,10 +725,10 @@ func (l *LinkedIn) MarkUnread(ctx context.Context, chatID string) error {
 func (l *LinkedIn) SetMuted(ctx context.Context, chatID string, muted bool) error {
 	chat, ok := l.st.ChatFor(Name, chatID)
 	if !ok {
-		return errNotFound
+		return writefail.At(writefail.StepChat, errNotFound)
 	}
 	if err := l.st.PutChat(Name, store.ChatInfo{ID: chat, Muted: &muted}); err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	l.changed()
 	return nil

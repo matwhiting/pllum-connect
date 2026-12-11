@@ -18,6 +18,7 @@ import (
 
 	"github.com/matwhiting/pllum-connect/internal/store"
 	"github.com/matwhiting/pllum-connect/internal/wire"
+	"github.com/matwhiting/pllum-connect/internal/writefail"
 )
 
 // React sends his reaction to a held line, or with an empty emoji removes
@@ -27,40 +28,40 @@ import (
 // before Meta had it. A line only Beeper's copy holds is notOnNetwork.
 func (m *Messenger) React(ctx context.Context, chatID, messageID, emoji, transactionID string) error {
 	if err := m.writeGate(); err != nil {
-		return err
+		return writefail.At(writefail.StepGate, err)
 	}
 	if strings.HasPrefix(messageID, "beeper:") {
-		return errNotOnNetwork
+		return writefail.At(writefail.StepChat, errNotOnNetwork)
 	}
 	chat, err := m.writableChat(chatID)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepChat, err)
 	}
 	prev, held, err := m.st.OutgoingTxn(Name, transactionID)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	if held && prev.State != store.OutFailed {
 		return nil
 	}
 	l, ok, err := m.st.Line(Name, chat, messageID)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	if !ok {
-		return errNotFound
+		return writefail.At(writefail.StepChat, errNotFound)
 	}
 	if isMetaLine(l.ID) {
 		if _, ok := m.threadOfChat(chat); !ok {
-			return errNotOnNetwork
+			return writefail.At(writefail.StepChat, errNotOnNetwork)
 		}
 	} else if !isEncryptedChat(chat) {
-		return errNotOnNetwork
+		return writefail.At(writefail.StepChat, errNotOnNetwork)
 	}
 	o := prev
 	if held {
 		if err := m.st.SetOutgoingState(Name, o.ID, store.OutSending, ""); err != nil {
-			return err
+			return writefail.At(writefail.StepStore, err)
 		}
 	} else {
 		req := sendRequest{Target: messageID, Emoji: emoji}
@@ -69,7 +70,7 @@ func (m *Messenger) React(ctx context.Context, chatID, messageID, emoji, transac
 		}
 		body, err := json.Marshal(req)
 		if err != nil {
-			return errInternal
+			return writefail.At(writefail.StepStore, errInternal)
 		}
 		o = store.Outgoing{ID: "reaction:" + itoa(methods.GenerateEpochID()), ChatID: chat, Kind: outReaction,
 			Txn: transactionID, MadeMs: m.clock.Now().UnixMilli(), Request: body}
@@ -77,7 +78,7 @@ func (m *Messenger) React(ctx context.Context, chatID, messageID, emoji, transac
 			if _, raced, _ := m.st.OutgoingTxn(Name, transactionID); raced {
 				return nil // another call with this transaction kept it first, and sends it
 			}
-			return err
+			return writefail.At(writefail.StepStore, err)
 		}
 	}
 	return m.react(o, emoji, l)
@@ -88,15 +89,15 @@ func (m *Messenger) React(ctx context.Context, chatID, messageID, emoji, transac
 func (m *Messenger) react(o store.Outgoing, emoji string, l store.Line) error {
 	var req sendRequest
 	if json.Unmarshal(o.Request, &req) != nil {
-		m.fail(o.ID, wire.Internal)
-		return errInternal
+		m.failRow(o.ID, wire.Internal, writefail.StepStore)
+		return writefail.At(writefail.StepStore, errInternal)
 	}
 	ctx, cancel := m.writeCtx()
 	defer cancel()
 	gen, w := m.writer()
 	if w == nil {
-		m.fail(o.ID, wire.Refused)
-		return errNotConnected
+		m.failRow(o.ID, wire.Refused, writefail.StepWriter)
+		return writefail.At(writefail.StepWriter, errNotConnected)
 	}
 	self, fbid := m.self()
 	var ran bool
@@ -111,8 +112,8 @@ func (m *Messenger) react(o store.Outgoing, emoji string, l store.Line) error {
 	} else {
 		jid, perr := watypes.ParseJID(o.ChatID)
 		if perr != nil || req.WAID == "" {
-			m.fail(o.ID, wire.Internal)
-			return errInternal
+			m.failRow(o.ID, wire.Internal, writefail.StepChat)
+			return writefail.At(writefail.StepChat, errInternal)
 		}
 		key := &waCommon.MessageKey{RemoteJID: proto.String(jid.String()), ID: proto.String(l.ID)}
 		if l.FromMe {
@@ -143,10 +144,10 @@ func (m *Messenger) react(o store.Outgoing, emoji string, l store.Line) error {
 // Meta stays sending (unclear); any other failed.
 func (m *Messenger) reactFailed(o store.Outgoing, ran bool, raw, err error) error {
 	if ran && unsure(raw) {
-		return errUnclear
+		return writefail.At(writefail.StepSend, writefail.Caused(errUnclear, raw))
 	}
-	m.fail(o.ID, wire.Refused)
-	return writeErr(ran, raw, err)
+	m.failRow(o.ID, wire.Refused, writefail.StepSend)
+	return stepErr(writefail.StepSend, ran, raw, err)
 }
 
 // MarkRead tells Meta he has read the chat up to and including through (the
@@ -158,11 +159,11 @@ func (m *Messenger) reactFailed(o store.Outgoing, ran bool, raw, err error) erro
 // either way.
 func (m *Messenger) MarkRead(ctx context.Context, chatID, through string) error {
 	if err := m.writeGate(); err != nil {
-		return err
+		return writefail.At(writefail.StepGate, err)
 	}
 	chat, err := m.writableChat(chatID)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepChat, err)
 	}
 	var upTo store.Line
 	var ok bool
@@ -171,14 +172,14 @@ func (m *Messenger) MarkRead(ctx context.Context, chatID, through string) error 
 			return nil // nothing to read
 		}
 	} else if upTo, ok, err = m.st.Line(Name, chat, through); err == nil && !ok {
-		return errNotFound
+		return writefail.At(writefail.StepChat, errNotFound)
 	}
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	lines, err := m.st.Unread(Name, chat, upTo.TimeMs)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	encrypted := isEncryptedChat(chat)
 	var metaAt int64
@@ -204,7 +205,7 @@ func (m *Messenger) MarkRead(ctx context.Context, chatID, through string) error 
 	if (metaAt > 0 && threaded) || len(senders) > 0 {
 		gen, w := m.writer()
 		if w == nil {
-			return errNotConnected
+			return writefail.At(writefail.StepWriter, errNotConnected)
 		}
 		// Each receipt has a budget of its own, as each waits its turn.
 		if metaAt > 0 && threaded {
@@ -212,13 +213,13 @@ func (m *Messenger) MarkRead(ctx context.Context, chatID, through string) error 
 			_, ran, raw, err := m.execute(wctx, gen, w, &socket.ThreadMarkReadTask{ThreadId: key, LastReadWatermarkTs: metaAt, SyncGroup: 1})
 			cancel()
 			if err != nil {
-				return writeErr(ran, raw, err)
+				return stepErr(writefail.StepSend, ran, raw, err)
 			}
 		}
 		if len(senders) > 0 {
 			jid, err := watypes.ParseJID(chat)
 			if err != nil {
-				return errInternal
+				return writefail.At(writefail.StepChat, errInternal)
 			}
 			now := m.clock.Now()
 			for _, by := range senders {
@@ -232,14 +233,14 @@ func (m *Messenger) MarkRead(ctx context.Context, chatID, through string) error 
 				})
 				cancel()
 				if err != nil {
-					return writeErr(ran, raw, err)
+					return stepErr(writefail.StepSend, ran, raw, err)
 				}
 			}
 		}
 	}
 	ms := upTo.TimeMs
 	if err := m.st.PutChat(Name, store.ChatInfo{ID: chat, ReadThroughMs: &ms, ReadForwardOnly: true}); err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	m.changed()
 	return nil
@@ -251,16 +252,16 @@ func (m *Messenger) MarkRead(ctx context.Context, chatID, through string) error 
 func (m *Messenger) MarkUnread(ctx context.Context, chatID string) error {
 	chat, err := m.writableChat(chatID)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepChat, err)
 	}
 	in, ok, err := m.st.NewestIncoming(Name, chat)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	if ok {
 		before := in.TimeMs - 1
 		if err := m.st.PutChat(Name, store.ChatInfo{ID: chat, ReadThroughMs: &before}); err != nil {
-			return err
+			return writefail.At(writefail.StepStore, err)
 		}
 	}
 	m.changed()
@@ -274,28 +275,28 @@ func (m *Messenger) MarkUnread(ctx context.Context, chatID string) error {
 func (m *Messenger) SetMuted(ctx context.Context, chatID string, muted bool) error {
 	chat, err := m.writableChat(chatID)
 	if err != nil {
-		return err
+		return writefail.At(writefail.StepChat, err)
 	}
 	if key, ok := m.threadOfChat(chat); ok {
 		if err := m.writeGate(); err != nil {
-			return err
+			return writefail.At(writefail.StepGate, err)
 		}
 		wctx, cancel := m.writeCtx()
 		defer cancel()
 		gen, w := m.writer()
 		if w == nil {
-			return errNotConnected
+			return writefail.At(writefail.StepWriter, errNotConnected)
 		}
 		expire := int64(0)
 		if muted {
 			expire = -1
 		}
 		if _, ran, raw, err := m.execute(wctx, gen, w, &socket.MuteThreadTask{ThreadKey: key, MuteExpireTimeMS: expire, SyncGroup: 1}); err != nil {
-			return writeErr(ran, raw, err)
+			return stepErr(writefail.StepSend, ran, raw, err)
 		}
 	}
 	if err := m.st.PutChat(Name, store.ChatInfo{ID: chat, Muted: &muted}); err != nil {
-		return err
+		return writefail.At(writefail.StepStore, err)
 	}
 	m.changed()
 	return nil

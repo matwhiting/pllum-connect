@@ -41,6 +41,7 @@ import (
 	"github.com/matwhiting/pllum-connect/internal/network"
 	"github.com/matwhiting/pllum-connect/internal/store"
 	"github.com/matwhiting/pllum-connect/internal/wire"
+	"github.com/matwhiting/pllum-connect/internal/writefail"
 )
 
 var (
@@ -276,7 +277,7 @@ func New(st *store.Store, dir string, key [32]byte, emit network.Emit, opts Opti
 		l.media = mediacache.New(dir, key)
 	}
 	l.outbox = network.Outbox{Begin: l.beginSends, End: l.work.Done, Deliver: l.deliver,
-		Stopped: func(id string) { l.fail(id, wire.NotConnected) }, Busy: func(d int) { l.busy.Add(int32(d)) }}
+		Stopped: func(id string) { l.fail(id, wire.NotConnected, writefail.StepStopped, nil) }, Busy: func(d int) { l.busy.Add(int32(d)) }}
 	l.pause = &pause{now: func() time.Time { return l.clock.Now() }}
 	if opts.HistoryQueue {
 		l.bq = l.newBacklog()

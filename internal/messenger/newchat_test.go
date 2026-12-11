@@ -607,7 +607,7 @@ func TestAFailedNewChatsThreadIsNeverStored(t *testing.T) {
 		err  error
 		want network.SendState
 	}{
-		{"refused", whatsmeow.ErrServerReturnedError, network.SendState{State: network.SendFailed, Kind: wire.Refused}},
+		{"refused", whatsmeow.ErrServerReturnedError, network.SendState{State: network.SendFailed, Kind: wire.Refused, FailStep: "send"}},
 		{"unclear", whatsmeow.ErrMessageTimedOut, network.SendState{State: network.SendUnknown}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

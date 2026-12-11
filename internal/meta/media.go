@@ -23,6 +23,9 @@ type StatusError int
 
 func (e StatusError) Error() string { return "status " + strconv.Itoa(int(e)) }
 
+// HTTPStatus is the status, for a failed write's line (writefail).
+func (e StatusError) HTTPStatus() int { return int(e) }
+
 // Download fetches a file from Meta's CDN at url with the signed-in
 // client's HTTP client h (no cookies: the CDN address is signed), with the
 // headers mautrix-meta's media downloads send for an image
