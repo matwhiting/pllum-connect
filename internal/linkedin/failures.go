@@ -11,7 +11,7 @@ import (
 // LinkedIn's steps (writefail), in the order a write meets them:
 //
 //	request  Pllum's request is not one LinkedIn can take
-//	gate     not signed in, LinkedIn's pause, or a new chat's or group's cap or hold
+//	gate     not signed in, LinkedIn's pause (before its request, too), or a new chat's or group's cap or hold
 //	chat     the chat, or the line written about, is not held or not on LinkedIn
 //	file     the file can't be read or is too large
 //	store    the helper's own store failed
@@ -20,7 +20,7 @@ import (
 //	create   NewChat or NewGroupChat, which carry the first message
 //	upload   the file's upload
 //	send     the message, the reaction, or marking read or unread
-//	stopped  the helper stopped before its turn, or a restart cut it off
+//	stopped  the helper stopped before its turn, a restart cut it off, or the run ended before its request
 
 // failures is LinkedIn's failed-write lines.
 func (l *LinkedIn) failures() *writefail.Log { return writefail.For(l.dir, Name) }
@@ -77,8 +77,22 @@ func causeOf(ran bool, raw, err error) error {
 	return err
 }
 
-// stepErr is writeErr marked with the step it failed at, carrying what
-// made it for the failure line.
+// stepErr is writeErr marked with the step it failed at (askedStep),
+// carrying what made it for the failure line.
 func stepErr(step string, ran bool, raw, err error) error {
-	return writefail.At(step, writefail.Caused(writeErr(ran, raw, err), causeOf(ran, raw, err)))
+	return writefail.At(askedStep(step, ran, err), writefail.Caused(writeErr(ran, raw, err), causeOf(ran, raw, err)))
+}
+
+// askedStep is the step a write failed at when its request was step: step
+// itself once the request was asked (ran), else why it never was, err from
+// gate: LinkedIn's pause (gate), or the run ended, by a sign-out or a
+// restart (stopped).
+func askedStep(step string, ran bool, err error) string {
+	switch {
+	case ran:
+		return step
+	case wire.KindOf(err) == wire.RateLimited:
+		return writefail.StepGate
+	}
+	return writefail.StepStopped
 }

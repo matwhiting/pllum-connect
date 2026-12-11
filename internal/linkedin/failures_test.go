@@ -99,3 +99,31 @@ func TestAWriteRefusedAtOnceNamesItsStep(t *testing.T) {
 		t.Fatalf("the network wrote %q: the server writes these", lines)
 	}
 }
+
+// A write whose request was never asked failed before LinkedIn, not at
+// its own step: at the gate for LinkedIn's pause, stopped when the run
+// ended (a sign-out or a restart). One that was asked keeps its step.
+func TestAWriteNeverAskedFailsAtGateOrStopped(t *testing.T) {
+	for _, c := range []struct {
+		step string
+		ran  bool
+		err  error
+		want string
+	}{
+		{writefail.StepSend, false, errRateLimited, writefail.StepGate},
+		{writefail.StepCreate, false, errRateLimited, writefail.StepGate},
+		{writefail.StepSend, false, errNotConnected, writefail.StepStopped},
+		{writefail.StepCreate, false, errNotConnected, writefail.StepStopped},
+		{writefail.StepUpload, false, errNotConnected, writefail.StepStopped},
+		{writefail.StepSend, true, statusErr(422), writefail.StepSend},
+		{writefail.StepCreate, true, errRateLimited, writefail.StepCreate},
+	} {
+		if got := askedStep(c.step, c.ran, c.err); got != c.want {
+			t.Errorf("askedStep(%s, ran %v, %v) = %q, want %q", c.step, c.ran, c.err, got, c.want)
+		}
+	}
+	// marked on the error a write Pllum waits on returns, too
+	if err := stepErr(writefail.StepSend, false, nil, errRateLimited); writefail.StepOf(err) != writefail.StepGate || wire.KindOf(err) != wire.RateLimited {
+		t.Errorf("stepErr never asked = %v at %q", err, writefail.StepOf(err))
+	}
+}

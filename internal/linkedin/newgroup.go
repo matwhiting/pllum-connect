@@ -327,17 +327,17 @@ func (l *LinkedIn) deliverGroup(base context.Context, id string, o store.Outgoin
 		// held, the counts given back, and the key may start it again once
 		// its mark is taken off. If that can't be kept, it stays marked
 		// asked: never asked again.
-		kind := wire.Offline
+		kind, step := wire.Offline, writefail.StepCreate
 		switch {
 		case !ran && held:
-			kind = wire.NewChatHold
+			kind, step = wire.NewChatHold, writefail.StepGate
 		case !ran:
-			kind = wire.KindOf(err)
+			kind, step = wire.KindOf(err), askedStep(writefail.StepCreate, ran, err)
 		}
 		if l.markGroupAsked(id, false) {
 			l.newChats.GiveGroup()
 		}
-		l.fail(id, kind, writefail.StepCreate, causeOf(ran, raw, err))
+		l.fail(id, kind, step, causeOf(ran, raw, err))
 		return
 	case wire.KindOf(err) == wire.RateLimited:
 		l.fail(id, wire.RateLimited, writefail.StepCreate, raw) // LinkedIn pushed back: the pause has begun, and held new chats and groups

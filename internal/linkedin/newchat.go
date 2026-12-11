@@ -199,7 +199,7 @@ func (l *LinkedIn) deliverNew(base context.Context, id string, o store.Outgoing,
 	switch {
 	case err == nil:
 	case !ran:
-		l.fail(id, wire.KindOf(err), writefail.StepCreate, err) // never asked: a pause, or the run ended
+		l.fail(id, wire.KindOf(err), askedStep(writefail.StepCreate, ran, err), err) // never asked: a pause, or the run ended
 		return
 	case wire.KindOf(err) == wire.RateLimited:
 		l.fail(id, wire.RateLimited, writefail.StepCreate, raw) // LinkedIn pushed back: the pause has begun, and held new chats

@@ -465,7 +465,7 @@ func (l *LinkedIn) deliver(base context.Context, id string) {
 			return err
 		})
 		if err != nil {
-			l.fail(id, failKind(ran, raw, err), writefail.StepUpload, causeOf(ran, raw, err)) // an upload is not a message: nothing was sent
+			l.fail(id, failKind(ran, raw, err), askedStep(writefail.StepUpload, ran, err), causeOf(ran, raw, err)) // an upload is not a message: nothing was sent
 			return
 		}
 		if asset.IsEmpty() {
@@ -490,7 +490,7 @@ func (l *LinkedIn) deliver(base context.Context, id string) {
 	switch {
 	case err == nil:
 	case !ran:
-		l.fail(id, wire.KindOf(err), writefail.StepSend, err) // never asked: a pause, or the run ended
+		l.fail(id, wire.KindOf(err), askedStep(writefail.StepSend, ran, err), err) // never asked: a pause, or the run ended
 		return
 	case wire.KindOf(err) == wire.RateLimited:
 		l.fail(id, wire.RateLimited, writefail.StepSend, raw) // LinkedIn pushed back, and the pause has begun
@@ -629,9 +629,9 @@ func (l *LinkedIn) React(ctx context.Context, chatID, messageID, emoji, transact
 		return cli.SendReaction(ctx, target, emoji)
 	})
 	if err != nil {
-		kind := failKind(ran, raw, err)
-		l.failRow(o.ID, kind, writefail.StepSend)
-		return writefail.At(writefail.StepSend, writefail.Caused(&wire.Error{Kind: kind}, causeOf(ran, raw, err)))
+		kind, step := failKind(ran, raw, err), askedStep(writefail.StepSend, ran, err)
+		l.failRow(o.ID, kind, step)
+		return writefail.At(step, writefail.Caused(&wire.Error{Kind: kind}, causeOf(ran, raw, err)))
 	}
 	// Removed: the count's own update, if others reacted the same, puts it
 	// back without him.
