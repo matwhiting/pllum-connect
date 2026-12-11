@@ -732,6 +732,8 @@ func (g *Instagram) deliver(id string) {
 		if !ok {
 			if !maybe {
 				g.fail(id, wire.Refused, writefail.StepSend, err)
+			} else {
+				g.noteUnclear(id, writefail.StepSend, err)
 			}
 			return // maybe: it stays sending
 		}
@@ -768,6 +770,7 @@ func (g *Instagram) deliver(id string) {
 	switch {
 	case ok:
 	case maybe:
+		g.noteUnclear(id, writefail.StepSend, err)
 		return // it stays sending
 	case textSent:
 		g.fail(id, wire.Unclear, writefail.StepSend, err) // its text went, the file did not: the key's next send is the file alone

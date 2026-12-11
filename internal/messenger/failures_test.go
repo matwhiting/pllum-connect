@@ -127,3 +127,30 @@ func TestAWriteRefusedAtOnceNamesItsStep(t *testing.T) {
 		}
 	})
 }
+
+// A send that may have reached Meta stays as it is, and still writes its
+// line, as unclear; one whose answer simply has not come writes nothing.
+func TestASendThatMayHaveGoneWritesItsLine(t *testing.T) {
+	h := newHarness(t)
+	h.signIn(t)
+	h.f.setErr("SendFBMessage", fmt.Errorf("%s: %w", testkit.LeakyText, whatsmeow.ErrMessageTimedOut))
+	id := h.send(t, network.Outgoing{ChatID: aliceChat, Text: canary + " slow"})
+	if st := h.m.SendState(id); st.State == network.SendFailed || st.FailStep != "" {
+		t.Fatalf("the send is %+v, want it not failed", st)
+	}
+	lines := testkit.FailureLines(t, h.dir, Name)
+	if len(lines) != 1 || !strings.HasSuffix(lines[0], " messenger send failed at send as unclear: whatsmeow.ErrMessageTimedOut") {
+		t.Fatalf("lines %q", lines)
+	}
+	testkit.AssertClean(t, lines[0])
+
+	h2 := newHarness(t)
+	h2.signIn(t)
+	h2.f.mu.Lock()
+	h2.f.answer = func(*socket.SendMessageTask) *table.LSTable { return &table.LSTable{} }
+	h2.f.mu.Unlock()
+	h2.send(t, network.Outgoing{ChatID: groupChat, Text: canary + " echo to come"})
+	if lines := testkit.FailureLines(t, h2.dir, Name); len(lines) != 0 {
+		t.Fatalf("an answer still to come wrote %q", lines)
+	}
+}

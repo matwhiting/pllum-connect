@@ -359,6 +359,7 @@ func (g *Instagram) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 	case unsure(raw):
 		// It may have reached Meta: never asked again.
 		_ = g.st.SetOutgoingState(Name, id, store.OutUnknown, "")
+		g.noteUnclear(id, writefail.StepCreate, err)
 		return
 	default:
 		// Meta said no. A pushback has held new chats and groups already,
@@ -373,6 +374,7 @@ func (g *Instagram) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 	if !ok {
 		// Made, but not named in a way the helper can read: unknown.
 		_ = g.st.SetOutgoingState(Name, id, store.OutUnknown, "")
+		g.noteUnclear(id, writefail.StepCreate, nil)
 		return
 	}
 	if !g.mayBeNewGroup(chat, gr.Members) {
@@ -405,6 +407,7 @@ func (g *Instagram) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 		// It may have reached Meta: never asked again. Its echo may still
 		// settle it.
 		_ = g.st.SetOutgoingState(Name, id, store.OutUnknown, "")
+		g.noteUnclear(id, writefail.StepSend, err)
 		return
 	case ran && neverReached(raw):
 		// Its connection was never made (the send mutation is asked once):

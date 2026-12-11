@@ -416,6 +416,7 @@ func (m *Messenger) deliver(id string) {
 		lineID, ms, out := s.message(false, reply)
 		switch out {
 		case sentMaybe:
+			m.noteUnclear(id, writefail.StepSend, s.err)
 			m.unsettled(id, req) // it may have gone
 			return
 		case sentRefused:
@@ -441,6 +442,7 @@ func (m *Messenger) deliver(id string) {
 	lineID, ms, out := s.message(true, reply)
 	switch out {
 	case sentMaybe:
+		m.noteUnclear(id, writefail.StepSend, s.err)
 		m.unsettled(id, req) // it may have gone
 		return
 	case sentRefused:
@@ -533,6 +535,7 @@ var errNotAsked = &wire.Error{Kind: wire.Refused}
 // keeping in the row, as its request leaves, that it is being asked (so a
 // stop during it is unknown at the next start, never sent again).
 func (s *sender) message(file bool, reply store.Line) (lineID string, ms int64, out sendOutcome) {
+	s.err = nil
 	if s.encrypted() {
 		id := s.o.ID
 		if file && s.req.FileID != "" {
@@ -631,10 +634,10 @@ func (s *sender) sendFB(id string, app *waConsumerApplication.ConsumerApplicatio
 		return err
 	})
 	if err != nil {
+		s.err = err
 		if ran && unsure(raw) {
 			return "", 0, sentMaybe
 		}
-		s.err = err
 		return "", 0, sentRefused
 	}
 	ms := resp.Timestamp.UnixMilli()
@@ -652,10 +655,10 @@ func (s *sender) sendTask(task *socket.SendMessageTask, otid string) (string, in
 	defer cancel()
 	resp, ran, raw, err := s.m.executeThen(ctx, s.gen, s.w, task, s.asking)
 	if err != nil {
+		s.err = err
 		if ran && unsure(raw) {
 			return "", 0, sentMaybe
 		}
-		s.err = err
 		return "", 0, sentRefused
 	}
 	lineID, refused := sentOf(resp, otid)

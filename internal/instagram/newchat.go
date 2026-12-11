@@ -268,6 +268,7 @@ func (g *Instagram) deliverNew(id string, o store.Outgoing, req sendRequest) {
 		// It may have reached Meta: never asked again. Its echo may
 		// still settle it.
 		_ = g.st.SetOutgoingState(Name, id, store.OutUnknown, "")
+		g.noteUnclear(id, writefail.StepSend, err)
 		return
 	default:
 		if ran && !pushback(raw) {

@@ -343,6 +343,7 @@ func (m *Messenger) deliverNew(id string, o store.Outgoing, req sendRequest) {
 			// answers after the frame went out (a cut connection's
 			// retryFrame finding no socket once its reconnect wait ends), so
 			// for this first message it never proves nothing left.
+			m.noteUnclear(id, writefail.StepSend, err)
 			m.forget(id)
 		case ran && notReached(raw):
 			m.fail(id, wire.NotConnected, writefail.StepSend, err)

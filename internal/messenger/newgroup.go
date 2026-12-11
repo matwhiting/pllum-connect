@@ -426,6 +426,7 @@ func (m *Messenger) deliverGroup(id string, o store.Outgoing, req sendRequest) {
 		// It may have reached Meta (a timeout, a cut stream, an answer that
 		// can't be read): never asked again.
 		_ = m.st.SetOutgoingState(Name, id, store.OutUnknown, "")
+		m.noteUnclear(id, writefail.StepCreate, err)
 		return
 	}
 	if resp == nil {
@@ -504,6 +505,7 @@ func (m *Messenger) firstGroupMessage(id string, gen int, w msgrWriter, chat str
 	case neverLeft(raw):
 		m.fail(id, wire.Offline, writefail.StepSend, err) // provably never left: nothing held; the group stays
 	case unsure(raw):
+		m.noteUnclear(id, writefail.StepSend, err)
 		m.forget(id) // it may have reached Meta: never asked again
 	default:
 		// Meta said no, or pushed back (queuePushedBack has held both Meta

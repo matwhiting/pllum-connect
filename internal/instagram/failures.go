@@ -43,6 +43,16 @@ func (g *Instagram) failRow(id string, kind wire.Kind, step string) {
 	_ = g.st.FailOutgoing(Name, id, string(kind), step)
 }
 
+// noteUnclear writes the line of a write that may have reached Meta all
+// the same, and is left as it is (sending, or unknown): never sent again,
+// so Pllum hears unclear or unknown. Its row keeps no step: it has not
+// failed.
+func (g *Instagram) noteUnclear(id, step string, cause error) {
+	if o, ok, _ := g.st.Outgoing(Name, id); ok {
+		g.failures().RecordStep(g.clock.Now(), writeOf(o), step, wire.Unclear, writefail.CauseOf(cause))
+	}
+}
+
 // writeOf is the write kind of an outbox row.
 func writeOf(o store.Outgoing) string {
 	if o.Kind == outReaction {

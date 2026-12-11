@@ -66,6 +66,20 @@ func (m *Messenger) failRow(id string, kind wire.Kind, step string) {
 	_ = m.st.FailOutgoing(Name, id, string(kind), step)
 }
 
+// noteUnclear writes the line of a write that may have reached Meta all
+// the same, and is left as it is (sending, or unknown): never sent again,
+// so Pllum hears unclear or unknown. Its row keeps no step: it has not
+// failed. Nothing is written without a cause (an answer still to come is
+// no failure).
+func (m *Messenger) noteUnclear(id, step string, cause error) {
+	if cause == nil {
+		return
+	}
+	if o, ok, _ := m.st.Outgoing(Name, id); ok {
+		m.failures().RecordStep(m.clock.Now(), writeOf(o), step, wire.Unclear, writefail.CauseOf(cause))
+	}
+}
+
 // writeOf is the write kind of an outbox row.
 func writeOf(o store.Outgoing) string {
 	if o.Kind == outReaction {

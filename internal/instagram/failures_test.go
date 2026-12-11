@@ -153,3 +153,19 @@ func TestFailuresAreRateLimited(t *testing.T) {
 		t.Fatalf("lines %q", lines)
 	}
 }
+
+// A send that may have reached Meta stays as it is, and still writes its
+// line, as unclear.
+func TestASendThatMayHaveGoneWritesItsLine(t *testing.T) {
+	h := signedIn(t)
+	h.m.setErr("SendMessage", fmt.Errorf("%s: %w", testkit.LeakyText, context.DeadlineExceeded))
+	id := h.send(network.Outgoing{Text: "invented slow"})
+	if st := h.g.SendState(id); st.State != network.SendSending || st.FailStep != "" {
+		t.Fatalf("the send is %+v, want sending with no step", st)
+	}
+	lines := testkit.FailureLines(t, h.dir, Name)
+	if len(lines) != 1 || !strings.HasSuffix(lines[0], " instagram send failed at send as unclear: context.DeadlineExceeded") {
+		t.Fatalf("lines %q", lines)
+	}
+	testkit.AssertClean(t, lines[0])
+}
