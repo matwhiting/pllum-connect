@@ -207,7 +207,8 @@ func (s *server) handleLine(l line) (stop bool) {
 // answer (writefail): the write kind its method and params name, the step
 // the network marked (request for one the server refused itself), the kind
 // Pllum is told. A write that fails later, in the network's own time,
-// writes its line there. A method that is not a write writes nothing.
+// writes its line there. A method that is not a write writes nothing, and
+// neither does a write already in flight (writefail.NoLine).
 func (s *server) recordWrite(n network.Network, method string, params json.RawMessage, err error) {
 	write := writeKind(method, params)
 	if write == "" {

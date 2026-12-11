@@ -87,3 +87,21 @@ func TestAWriteRefusedAtOnceWritesItsLine(t *testing.T) {
 		t.Errorf("a read wrote a line: %d lines", n)
 	}
 }
+
+// A reaction already in flight answers unclear but writes no line: the try
+// in flight settles it.
+func TestAWriteInFlightWritesNoLine(t *testing.T) {
+	clock := time.Date(2026, time.March, 1, 9, 0, 0, 0, time.UTC)
+	fake := &fakeNetwork{name: "whatsapp", reactErr: writefail.NoLine(&wire.Error{Kind: wire.Unclear})}
+	h := startNets(t, func(emit network.Emit) []network.Network {
+		fake.rawEmit, fake.emit = emit, emit.For("whatsapp")
+		return []network.Network{fake}
+	}, nil, func() time.Time { return clock })
+	result(t, h.hello())
+	if kind := kindOf(t, h.call("r1", "react", map[string]any{"chatID": "1@s.whatsapp.net", "messageID": "3EB0INVENTED", "emoji": "x", "transactionID": "t1"})); kind != "unclear" {
+		t.Fatalf("react answered %q, want unclear", kind)
+	}
+	if got := diagLines(t, h.dir, "whatsapp"); len(got) != 0 {
+		t.Fatalf("a reaction in flight wrote %q", got)
+	}
+}

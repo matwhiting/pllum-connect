@@ -67,5 +67,6 @@ func stepErr(step string, err, cause error) error {
 }
 
 // errInFlight answers a send already being tried: unclear, as before, and
-// no failure of its own (the try in flight settles it).
-var errInFlight = &wire.Error{Kind: wire.Unclear}
+// no failure of its own (the try in flight settles it), so it writes no
+// line, whether the network or the server would write it.
+var errInFlight = writefail.NoLine(&wire.Error{Kind: wire.Unclear})

@@ -114,6 +114,30 @@ func TestStepAndCauseRideAlongWithoutChangingTheError(t *testing.T) {
 	}
 }
 
+// A write already being tried answers unclear but is no failure of its
+// own: its line is never written, and it behaves as its kind otherwise.
+func TestAWriteInFlightWritesNoLine(t *testing.T) {
+	dir := t.TempDir()
+	l := For(dir, "whatsapp")
+	inFlight := NoLine(&wire.Error{Kind: wire.Unclear})
+	if wire.KindOf(inFlight) != wire.Unclear || inFlight.Error() != "unclear" {
+		t.Fatalf("NoLine changed the error: %v", inFlight)
+	}
+	if !IsNoLine(inFlight) || !IsNoLine(At(StepSend, inFlight)) || IsNoLine(&wire.Error{Kind: wire.Unclear}) || NoLine(nil) != nil {
+		t.Fatalf("IsNoLine is wrong")
+	}
+	l.Record(at(0), React, inFlight)
+	l.Record(at(1), React, At(StepSend, inFlight))
+	if got := lines(t, diag.For(dir, "whatsapp").Path()); len(got) != 0 {
+		t.Fatalf("a write in flight wrote %q", got)
+	}
+	// and it holds back nothing: the next real failure is written, with no count
+	l.Record(at(2), React, At(StepSend, &wire.Error{Kind: wire.Refused}))
+	if got := lines(t, diag.For(dir, "whatsapp").Path()); len(got) != 1 || strings.Contains(got[0], "more") {
+		t.Fatalf("lines %q", got)
+	}
+}
+
 func TestCauseNamesTypesCodesAndSentinelsOnly(t *testing.T) {
 	opErr := &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
 	cases := []struct {

@@ -72,9 +72,10 @@ func set(words ...string) map[string]bool {
 // Error() is its text, and Unwrap reaches it alone, so errors.Is, errors.As
 // and wire.KindOf answer as before. The cause is read only by CauseOf.
 type Error struct {
-	step  string
-	err   error
-	cause error
+	step   string
+	err    error
+	cause  error
+	noLine bool
 }
 
 func (e *Error) Error() string { return e.err.Error() }
@@ -101,6 +102,26 @@ func Caused(err, cause error) error {
 		return err
 	}
 	return &Error{err: err, cause: CauseOf(cause)}
+}
+
+// NoLine marks err as no failure of its own: a write already being tried,
+// whose own try settles it and writes its line if it fails. Record writes
+// nothing for it; everything else sees err as it is. A nil err is nil.
+func NoLine(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &Error{err: err, noLine: true}
+}
+
+// IsNoLine reports whether err is marked NoLine.
+func IsNoLine(err error) bool {
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if m, ok := e.(*Error); ok && m.noLine {
+			return true
+		}
+	}
+	return false
 }
 
 // StepOf is the step err is marked with, or "".
@@ -159,9 +180,9 @@ const Every = time.Minute
 
 // Record writes the line for a write that failed with err: the step err is
 // marked with (else other), the kind Pllum was told (wire.KindOf), and the
-// cause it carries. A nil err writes nothing.
+// cause it carries. A nil err, or one marked NoLine, writes nothing.
 func (l *Log) Record(now time.Time, write string, err error) {
-	if err == nil {
+	if err == nil || IsNoLine(err) {
 		return
 	}
 	l.RecordStep(now, write, StepOf(err), wire.KindOf(err), CauseOf(err))

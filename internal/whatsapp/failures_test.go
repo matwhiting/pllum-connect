@@ -95,6 +95,25 @@ func TestAWriteRefusedAtOnceNamesItsStep(t *testing.T) {
 			t.Fatalf("the network wrote %q", lines)
 		}
 	})
+	t.Run("a reaction already in flight", func(t *testing.T) {
+		r, c := withAlice(t)
+		c.with(func() { c.sendErr = fmt.Errorf("%w %d", whatsmeow.ErrServerReturnedError, 479) })
+		if err := r.w.React(ctx, aliceJID.String(), "3EB0A0000000000000001", "👍", "txn-1"); wire.KindOf(err) != wire.Refused {
+			t.Fatalf("React = %v, want refused", err)
+		}
+		o, ok, _ := r.st.OutgoingTxn(Name, "txn-1")
+		if !ok {
+			t.Fatal("no row for the reaction")
+		}
+		// tried again while its first try still runs: unclear, and no line
+		r.w.smu.Lock()
+		r.w.inflight[o.ID] = true
+		r.w.smu.Unlock()
+		err := r.w.React(ctx, aliceJID.String(), "3EB0A0000000000000001", "👍", "txn-1")
+		if wire.KindOf(err) != wire.Unclear || !writefail.IsNoLine(err) {
+			t.Fatalf("React in flight = %v, want unclear with no line", err)
+		}
+	})
 	t.Run("a chat not held", func(t *testing.T) {
 		r, _ := withAlice(t)
 		if _, err := r.w.Send(ctx, network.Outgoing{ChatID: "19990000000@s.whatsapp.net", Text: "invented"}); writefail.StepOf(err) != writefail.StepChat {
