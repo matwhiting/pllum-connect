@@ -27,8 +27,9 @@ import (
 // subcode, an errno, a kind), in chain order, wrappers left out. It never
 // reads an error's text, with two exceptions, each only the number a
 // library appends to its own fixed words, and only when it is short enough
-// to be a code: Meta's "unexpected HTTP status N" and whatsmeow's "server
-// returned error N" (neither keeps the number in a field). nil is "none".
+// to be a code (3 digits at most): Meta's "unexpected HTTP status N" and
+// whatsmeow's "server returned error N" (neither keeps the number in a
+// field). nil is "none".
 func Cause(err error) string {
 	if err == nil {
 		return "none"
@@ -102,7 +103,7 @@ func (c *causer) appended(sentinel error) string {
 			return "status " + strconv.Itoa(n)
 		}
 	case whatsmeow.ErrServerReturnedError:
-		if n, ok := after(c.top, whatsmeow.ErrServerReturnedError.Error()+" ", 5); ok {
+		if n, ok := after(c.top, whatsmeow.ErrServerReturnedError.Error()+" ", 3); ok {
 			return "code " + strconv.Itoa(n)
 		}
 	}

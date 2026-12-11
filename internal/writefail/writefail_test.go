@@ -161,6 +161,34 @@ func TestCauseNamesTypesCodesAndSentinelsOnly(t *testing.T) {
 	}
 }
 
+// A library's appended number is a code only when it is short: an
+// invented ID right after either library's fixed words is never printed,
+// and neither is a 4- or 5-digit run after whatsmeow's (its ack codes are
+// 3 digits).
+func TestAnAppendedNumberIsACodeOnlyWhenShort(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"meta, an ID after its words", fmt.Errorf("%w %s", httpclient.ErrUnexpectedError, inventedID), "messagix.ErrUnexpectedError"},
+		{"meta, five digits", fmt.Errorf("%w %d", httpclient.ErrUnexpectedError, 50312), "messagix.ErrUnexpectedError"},
+		{"meta, a status", fmt.Errorf("%w %d", httpclient.ErrUnexpectedError, 503), "messagix.ErrUnexpectedError status 503"},
+		{"whatsmeow, an ID after its words", fmt.Errorf("%w %s", whatsmeow.ErrServerReturnedError, inventedID), "whatsmeow.ErrServerReturnedError"},
+		{"whatsmeow, five digits", fmt.Errorf("%w %d", whatsmeow.ErrServerReturnedError, 47912), "whatsmeow.ErrServerReturnedError"},
+		{"whatsmeow, four digits", fmt.Errorf("%w %d", whatsmeow.ErrServerReturnedError, 4791), "whatsmeow.ErrServerReturnedError"},
+		{"whatsmeow, an ack code", fmt.Errorf("%w %d", whatsmeow.ErrServerReturnedError, 479), "whatsmeow.ErrServerReturnedError code 479"},
+		{"whatsmeow, a wrapper's text after it", fmt.Errorf("%w: server returned error 55501", fmt.Errorf("%w %d", whatsmeow.ErrServerReturnedError, 479)),
+			"whatsmeow.ErrServerReturnedError"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := Cause(c.err); got != c.want {
+				t.Errorf("Cause = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
 type statusOnly int
 
 func (s statusOnly) Error() string   { return "status " + inventedID }
