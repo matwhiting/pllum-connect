@@ -306,4 +306,3 @@ func sentinelName(err error) (string, bool) {
 	}
 	return "", false
 }
-
