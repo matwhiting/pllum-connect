@@ -446,7 +446,7 @@ func (l *LinkedIn) catchUpByToken(ctx context.Context, gen int, cli liClient) er
 	for _, d := range page.Metadata.DeletedURNs {
 		l.readOnly(urnString(d.Conversation.EntityURN))
 	}
-	l.storeConversations(page.Elements)
+	l.storeConversations(page.Elements, "")
 	return nil
 }
 
@@ -527,7 +527,7 @@ func (l *LinkedIn) listFolder(ctx context.Context, gen int, cli liClient, folder
 			// listing): nothing more is kept for it.
 			return errNotConnected
 		}
-		l.storeConversations(page.Elements)
+		l.storeConversations(page.Elements, folder)
 		next := page.Metadata.NextCursor
 		if first {
 			_ = l.keep("listCursor", folder+":"+next)
@@ -563,9 +563,9 @@ func (l *LinkedIn) newestStored() (time.Time, bool) {
 // fetched behind the catch-up, by the background work (freshStep), so the
 // chats show, and the state goes live, first. The marks are kept in the
 // store, so a restart fetches what an earlier run did not get to.
-func (l *LinkedIn) storeConversations(convs []linkedingo.Conversation) {
+func (l *LinkedIn) storeConversations(convs []linkedingo.Conversation, folder string) {
 	for _, c := range convs {
-		if l.storeConversation(c) {
+		if l.storeConversation(c, folder) {
 			_ = l.keep("fresh."+urnString(c.EntityURN), "1")
 		}
 	}
@@ -903,7 +903,7 @@ func (l *LinkedIn) onEvent(gen int, e *linkedingo.DecoratedEvent) {
 				return
 			}
 			if c := m.Conversation; !c.EntityURN.IsEmpty() && len(c.ConversationParticipants) > 0 {
-				l.storeConversation(c)
+				l.storeConversation(c, "")
 			}
 			_, _ = l.storeMessages([]linkedingo.Message{m}, store.SourceLive) // the stream has no page to hold back
 			l.changed()
@@ -929,7 +929,7 @@ func (l *LinkedIn) onEvent(gen int, e *linkedingo.DecoratedEvent) {
 			l.mu.Unlock()
 			return
 		}
-		l.storeConversation(data.DecoratedConversation.Result)
+		l.storeConversation(data.DecoratedConversation.Result, "")
 		l.changed()
 	case linkedingo.RealtimeEventTopicConversationDelete:
 		if data.DecoratedConversationDelete != nil {

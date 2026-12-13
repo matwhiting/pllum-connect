@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -614,5 +615,159 @@ func TestAMetaLineOverItsEarlyRowTellsPllum(t *testing.T) {
 	h.f.last().dispatch(newLine())
 	if n := quiet() - before; n != 0 {
 		t.Errorf("the same line again sent %d changed events, want 0", n)
+	}
+}
+
+// archivedOf is a chat's archived flag, nil while unknown.
+func (h *harness) archivedOf(t *testing.T, id string) *bool {
+	t.Helper()
+	return h.chat(t, id).Archived
+}
+
+// wantArchived fails unless the chat's archived flag reads want (nil:
+// unknown).
+func (h *harness) wantArchived(t *testing.T, what, id string, want *bool) {
+	t.Helper()
+	got := h.archivedOf(t, id)
+	switch {
+	case want == nil && got != nil:
+		t.Errorf("%s reads archived %v, want unknown", what, *got)
+	case want != nil && got == nil:
+		t.Errorf("%s reads archived unknown, want %v", what, *want)
+	case want != nil && *got != *want:
+		t.Errorf("%s reads archived %v, want %v", what, *got, *want)
+	}
+}
+
+var (
+	isArchived = func() *bool { b := true; return &b }()
+	inTheInbox = func() *bool { b := false; return &b }()
+)
+
+// Messenger keeps each thread's folder as the chat's archive state: read
+// from the rows it already gets, never written. Every key is invented.
+func TestAnArchivedFolderRowSetsArchived(t *testing.T) {
+	h := newHarness(t)
+	at := time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)
+	const erin, olderFrank int64 = 2000055, 2000066
+	tbl := inbox()
+	tbl.LSDeleteThenInsertThread = append(tbl.LSDeleteThenInsertThread,
+		thread(erin, table.ENCRYPTED_OVER_WA_ONE_TO_ONE, at.Add(-7*time.Hour), "archived"),
+		thread(olderFrank, table.ONE_TO_ONE, at.Add(-8*time.Hour), "e2ee_cutover_archived"),
+	)
+	h.f.table = tbl
+	h.signIn(t)
+
+	h.wantArchived(t, "an archived thread", fmt.Sprint(erin)+"@msgr", isArchived)
+	h.wantArchived(t, "an older thread cut over from the archive", fmt.Sprint(olderFrank)+"@msgr", isArchived)
+	h.wantArchived(t, "an inbox group", fmt.Sprint(groupOne), inTheInbox)
+	h.wantArchived(t, "an inbox encrypted one-to-one", fmt.Sprint(bobFBID)+"@msgr", inTheInbox)
+	h.wantArchived(t, "an encrypted chat in the inbox with an older thread cut over", fmt.Sprint(aliceFBID)+"@msgr", inTheInbox)
+
+	// Archived on another device: the realtime row, and the move Meta sends.
+	h.f.last().dispatch(&table.LSTable{LSUpdateOrInsertThread: []*table.LSUpdateOrInsertThread{{
+		ThreadKey: groupOne, ThreadType: table.GROUP_THREAD, FolderName: "archived", ParentThreadKey: -1, SyncGroup: 1,
+		LastActivityTimestampMs: at.UnixMilli(),
+	}}})
+	h.f.last().dispatch(&table.LSTable{LSMoveThreadToArchivedFolder: []*table.LSMoveThreadToArchivedFolder{{ThreadKey: bobFBID}}})
+	eventually(t, "the realtime archive", func() bool {
+		g, b := h.archivedOf(t, fmt.Sprint(groupOne)), h.archivedOf(t, fmt.Sprint(bobFBID)+"@msgr")
+		return g != nil && *g && b != nil && *b
+	})
+	if n := len(h.f.written()); n != 0 {
+		t.Errorf("reading the folders wrote %d tasks to Meta", n)
+	}
+}
+
+func TestMessageRequestsAreNotInbox(t *testing.T) {
+	h := newHarness(t)
+	at := time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)
+	requests := map[string]int64{
+		"pending": 2000101, "other": 2000102, "e2ee_cutover_pending": 2000103, "e2ee_cutover_other": 2000104,
+	}
+	tbl := inbox()
+	for folder, key := range requests {
+		tt := table.ENCRYPTED_OVER_WA_ONE_TO_ONE
+		if strings.HasPrefix(folder, "e2ee_cutover") {
+			tt = table.ONE_TO_ONE
+		}
+		tbl.LSDeleteThenInsertThread = append(tbl.LSDeleteThenInsertThread, thread(key, tt, at.Add(-9*time.Hour), folder))
+	}
+	h.f.table = tbl
+	h.signIn(t)
+	for folder, key := range requests {
+		h.wantArchived(t, "a request in "+folder, fmt.Sprint(key)+"@msgr", isArchived)
+	}
+	// Accepted: the thread comes back in the inbox.
+	h.f.last().dispatch(&table.LSTable{LSUpdateOrInsertThread: []*table.LSUpdateOrInsertThread{{
+		ThreadKey: requests["pending"], ThreadType: table.ENCRYPTED_OVER_WA_ONE_TO_ONE, FolderName: "inbox", ParentThreadKey: -1,
+		SyncGroup: 1, LastActivityTimestampMs: at.UnixMilli(),
+	}}})
+	eventually(t, "the accepted request", func() bool {
+		a := h.archivedOf(t, fmt.Sprint(requests["pending"])+"@msgr")
+		return a != nil && !*a
+	})
+}
+
+func TestARowWithNoFolderKeepsArchived(t *testing.T) {
+	h := newHarness(t)
+	at := time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)
+	tbl := inbox()
+	tbl.LSDeleteThenInsertThread = append(tbl.LSDeleteThenInsertThread, thread(groupTwo+5, table.GROUP_THREAD, at, ""))
+	h.f.table = tbl
+	h.signIn(t)
+	h.wantArchived(t, "a thread whose row names no folder", fmt.Sprint(groupTwo+5), nil)
+
+	h.f.last().dispatch(&table.LSTable{LSMoveThreadToArchivedFolder: []*table.LSMoveThreadToArchivedFolder{{ThreadKey: groupOne}}})
+	eventually(t, "the archive", func() bool {
+		a := h.archivedOf(t, fmt.Sprint(groupOne))
+		return a != nil && *a
+	})
+	// A row with no folder, then one in a folder that is neither the inbox
+	// nor the archive nor requests, each keep it.
+	for i, folder := range []string{"", "hidden", "montage"} {
+		h.f.last().dispatch(&table.LSTable{LSUpdateOrInsertThread: []*table.LSUpdateOrInsertThread{{
+			ThreadKey: groupOne, ThreadType: table.GROUP_THREAD, FolderName: folder, ParentThreadKey: -1, SyncGroup: 1,
+			LastActivityTimestampMs: at.Add(time.Duration(i+1) * time.Minute).UnixMilli(), ThreadName: canary + " renamed",
+		}}})
+		eventually(t, "the row", func() bool {
+			return h.chat(t, fmt.Sprint(groupOne)).LastActivityMs >= at.Add(time.Duration(i+1)*time.Minute).UnixMilli()
+		})
+		h.wantArchived(t, "a row in folder "+folderWord(folder), fmt.Sprint(groupOne), isArchived)
+	}
+	// An older thread's cutover row does not read over the encrypted chat's
+	// own state: Alice's chat archived, then her older thread's row again.
+	h.f.last().dispatch(&table.LSTable{LSMoveThreadToArchivedFolder: []*table.LSMoveThreadToArchivedFolder{{ThreadKey: aliceFBID}}})
+	eventually(t, "Alice archived", func() bool {
+		a := h.archivedOf(t, fmt.Sprint(aliceFBID)+"@msgr")
+		return a != nil && *a
+	})
+	h.f.last().dispatch(&table.LSTable{LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{
+		thread(aliceFBID, table.ONE_TO_ONE, at.Add(-30*time.Hour), "e2ee_cutover"),
+	}})
+	h.settle()
+	h.wantArchived(t, "an encrypted chat after its older thread's cutover row", fmt.Sprint(aliceFBID)+"@msgr", isArchived)
+}
+
+func TestSpamStillStaysOut(t *testing.T) {
+	h := newHarness(t)
+	at := time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)
+	const spammer int64 = 2000201
+	tbl := inbox()
+	tbl.LSDeleteThenInsertThread = append(tbl.LSDeleteThenInsertThread, thread(spammer, table.ENCRYPTED_OVER_WA_ONE_TO_ONE, at, "spam"))
+	h.f.table = tbl
+	h.signIn(t)
+	for _, id := range h.chatIDs(t) {
+		if id == fmt.Sprint(spammer)+"@msgr" || id == fmt.Sprint(spammer) {
+			t.Fatalf("a spam thread is a chat: %s", id)
+		}
+	}
+	// A move to the archive for a thread that is no chat makes none.
+	h.f.last().dispatch(&table.LSTable{LSMoveThreadToArchivedFolder: []*table.LSMoveThreadToArchivedFolder{{ThreadKey: spammer}}})
+	h.settle()
+	for _, id := range h.chatIDs(t) {
+		if id == fmt.Sprint(spammer)+"@msgr" || id == fmt.Sprint(spammer) {
+			t.Fatalf("a move to the archive made the spam thread a chat: %s", id)
+		}
 	}
 }

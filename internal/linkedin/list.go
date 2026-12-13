@@ -88,7 +88,7 @@ func (l *LinkedIn) listOlder(ctx context.Context) network.Step {
 			// The queue's: marked before it is stored, so the worker never
 			// sees it unmarked.
 			_ = l.keep("histDone."+id, histQueue)
-			if l.storeConversation(c) {
+			if l.storeConversation(c, folder) {
 				fresh = true
 			}
 		}
