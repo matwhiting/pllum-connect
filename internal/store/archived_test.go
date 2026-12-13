@@ -171,3 +171,65 @@ func TestArchivedUnknownListsOnlyChatsNotYetHeard(t *testing.T) {
 		t.Fatalf("ArchivedUnknown = %v, want the first chat and the group only", got)
 	}
 }
+
+func TestArchivedFillOnlyNeverOverwritesAKnownState(t *testing.T) {
+	s := openTest(t)
+	put(t, s, text(phoneChat, "3EB0A0009", base, "one"))
+	// Unknown: a fill-only write fills it.
+	if err := s.PutChat(net, ChatInfo{ID: phoneChat, Archived: ptr(true), ArchivedFillOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := archivedOf(t, s, phoneChat); got == nil || !*got {
+		t.Fatalf("a fill-only write to an unknown state gave %v, want true", got)
+	}
+	// Known: a fill-only write leaves it, whichever way it points.
+	if err := s.PutChat(net, ChatInfo{ID: phoneChat, Archived: ptr(false)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutChat(net, ChatInfo{ID: phoneChat, Archived: ptr(true), ArchivedFillOnly: true, Title: ptr("Invented")}); err != nil {
+		t.Fatal(err)
+	}
+	if got := archivedOf(t, s, phoneChat); got == nil || *got {
+		t.Fatalf("a fill-only write overwrote a known state: %v, want false", got)
+	}
+	if c := chatOf(t, s, phoneChat); c.Title != "Invented" {
+		t.Fatalf("the rest of a fill-only write was dropped: title %q", c.Title)
+	}
+	// A new chat made by a fill-only write holds it.
+	if err := s.PutChat(net, ChatInfo{ID: otherChat, Archived: ptr(true), ArchivedFillOnly: true, LastActivityMs: base}); err != nil {
+		t.Fatal(err)
+	}
+	if got := archivedOf(t, s, otherChat); got == nil || !*got {
+		t.Fatalf("a new chat made by a fill-only write reads %v", got)
+	}
+}
+
+func TestAMergeKeepsTheArchivedState(t *testing.T) {
+	s := openTest(t)
+	// The chat merged in knows its state; the target does not.
+	put(t, s, text(lidChat, "3EB0A0010", base, "one"))
+	put(t, s, text(phoneChat, "3EB0A0011", base+1000, "two"))
+	if err := s.PutChat(net, ChatInfo{ID: lidChat, Archived: ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Alias(net, lidChat, phoneChat); err != nil {
+		t.Fatal(err)
+	}
+	if got := archivedOf(t, s, phoneChat); got == nil || !*got {
+		t.Fatalf("after a merge into an unknown chat archived = %v, want true", got)
+	}
+	// The target's own state wins over the merged chat's.
+	put(t, s, text(groupChat, "3EB0A0012", base+2000, "three"))
+	if err := s.PutChat(net, ChatInfo{ID: groupChat, Archived: ptr(true)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutChat(net, ChatInfo{ID: otherChat, Archived: ptr(false), LastActivityMs: base}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Alias(net, groupChat, otherChat); err != nil {
+		t.Fatal(err)
+	}
+	if got := archivedOf(t, s, otherChat); got == nil || *got {
+		t.Fatalf("after a merge the target's own state was lost: %v, want false", got)
+	}
+}

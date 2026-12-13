@@ -170,8 +170,12 @@ type ChatInfo struct {
 	HistoryComplete *bool
 	ReadOnly        *bool // the chat can no longer be written to (LinkedIn deleted it); its lines stay
 	Archived        *bool // archived on the network (or a Messenger message request); false in the inbox. Read, never written to the network
-	LastActivityMs  int64
-	Participants    []Participant
+	// ArchivedFillOnly makes Archived fill only a state still unknown: a
+	// snapshot (a history blob, a stored setting) never overwrites what a
+	// live event or a newer row said.
+	ArchivedFillOnly bool
+	LastActivityMs   int64
+	Participants     []Participant
 }
 
 // maxParticipants is the most participants a Chat carries.
@@ -642,9 +646,9 @@ func (s *Store) Twins(network, suffix string) (map[string]string, error) {
 func mergeChat(tx *sql.Tx, network, from, into string) error {
 	if _, err := tx.Exec(`INSERT OR IGNORE INTO chats
 			(network, chat_id, kind, title, phone, muted, mute_end_ms, placed, read_only, beeper_chat_id,
-			 history_complete, read_through_ms, last_activity_ms)
+			 history_complete, read_through_ms, last_activity_ms, archived)
 			SELECT network, ?, kind, title, phone, muted, mute_end_ms, placed, read_only, beeper_chat_id,
-			 history_complete, read_through_ms, last_activity_ms
+			 history_complete, read_through_ms, last_activity_ms, archived
 			FROM chats WHERE network = ? AND chat_id = ?`, into, network, from); err != nil {
 		return err
 	}
@@ -654,7 +658,8 @@ func mergeChat(tx *sql.Tx, network, from, into string) error {
 			beeper_chat_id = COALESCE(t.beeper_chat_id, f.beeper_chat_id),
 			history_complete = MIN(t.history_complete, f.history_complete),
 			read_through_ms = MAX(t.read_through_ms, f.read_through_ms),
-			last_activity_ms = MAX(t.last_activity_ms, f.last_activity_ms)
+			last_activity_ms = MAX(t.last_activity_ms, f.last_activity_ms),
+			archived = COALESCE(t.archived, f.archived)
 		FROM (SELECT * FROM chats WHERE network = ?1 AND chat_id = ?2) AS f
 		WHERE t.network = ?1 AND t.chat_id = ?3`, network, from, into); err != nil {
 		return err
@@ -1017,7 +1022,7 @@ func (s *Store) PutChat(network string, c ChatInfo) error {
 					ELSE COALESCE(?, read_through_ms) END,
 				history_complete = COALESCE(?, history_complete),
 				read_only = COALESCE(?, read_only),
-				archived = COALESCE(?, archived),
+				archived = CASE WHEN ? AND archived IS NOT NULL THEN archived ELSE COALESCE(?, archived) END,
 				last_activity_ms = MAX(last_activity_ms, ?)
 			WHERE network = ? AND chat_id = ?`,
 			c.Kind,
@@ -1025,7 +1030,7 @@ func (s *Store) PutChat(network string, c ChatInfo) error {
 			c.Phone != nil, deref(c.Phone),
 			c.Muted, c.Muted, c.Muted, c.MuteEndMs,
 			c.ReadForwardOnly, c.ReadThroughMs, c.ReadThroughMs, c.HistoryComplete,
-			c.ReadOnly, c.Archived,
+			c.ReadOnly, c.ArchivedFillOnly, c.Archived,
 			c.LastActivityMs,
 			network, chat)
 		if err != nil {
