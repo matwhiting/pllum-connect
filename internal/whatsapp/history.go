@@ -64,6 +64,15 @@ func (w *WhatsApp) backfillArchived(ctx context.Context) {
 	if dev == nil || dev.ID == nil || dev.ChatSettings == nil || !w.online() {
 		return // after connect: Connected wakes the worker
 	}
+	// Once a run: a read that fails is tried again at the next start, not
+	// at every wake-up of the worker.
+	w.mu.Lock()
+	tried := w.backfilled
+	w.backfilled = true
+	w.mu.Unlock()
+	if tried {
+		return
+	}
 	ids, err := w.st.ArchivedUnknown(Name)
 	if err != nil {
 		return
@@ -84,7 +93,8 @@ func (w *WhatsApp) backfillArchived(ctx context.Context) {
 		if !found {
 			continue
 		}
-		if err := w.st.PutChat(Name, store.ChatInfo{ID: id, Archived: &archived}); err != nil {
+		// Fill only: a live archive event that landed since the read wins.
+		if err := w.st.PutChat(Name, store.ChatInfo{ID: id, Archived: &archived, ArchivedFillOnly: true}); err != nil {
 			return
 		}
 		changed = true
@@ -450,8 +460,10 @@ func (w *WhatsApp) chatInfo(chatID string, jid types.JID, conv *waHistorySync.Co
 		info.Muted, info.MuteEndMs = &muted, endMs
 	}
 	if conv.Archived != nil {
+		// A blob is a snapshot from when his phone built it: it fills a
+		// state still unknown, never one app state has given since.
 		archived := conv.GetArchived()
-		info.Archived = &archived
+		info.Archived, info.ArchivedFillOnly = &archived, true
 	}
 	return info
 }

@@ -2,12 +2,16 @@ package whatsapp
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waSyncAction"
+	wastore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
@@ -50,7 +54,7 @@ func TestArchiveEventSetsArchived(t *testing.T) {
 	before := len(r.log.Named("changed"))
 	r.send(archiveEvent(aliceJID, true))
 	if got := r.archivedIn(aliceJID.String()); got == nil || !*got {
-		t.Fatalf("after an archive event archived = %v, want true", got)
+		t.Fatalf("after an archive event archived = %v, want true", show(got))
 	}
 	r.clock.Advance(time.Hour)
 	if len(r.log.Named("changed")) <= before {
@@ -59,7 +63,7 @@ func TestArchiveEventSetsArchived(t *testing.T) {
 	// A full sync's archive event counts the same.
 	r.send(&events.Archive{JID: aliceJID, FromFullSync: true, Action: &waSyncAction.ArchiveChatAction{Archived: proto.Bool(true)}})
 	if got := r.archivedIn(aliceJID.String()); got == nil || !*got {
-		t.Fatalf("after a full sync's archive event archived = %v, want true", got)
+		t.Fatalf("after a full sync's archive event archived = %v, want true", show(got))
 	}
 	if n := c.writes(); n != 0 {
 		t.Errorf("reading the archive state wrote %d things to WhatsApp", n)
@@ -73,12 +77,12 @@ func TestUnarchiveEventClearsIt(t *testing.T) {
 	r.send(archiveEvent(aliceJID, true))
 	r.send(archiveEvent(aliceJID, false))
 	if got := r.archivedIn(aliceJID.String()); got == nil || *got {
-		t.Fatalf("after an unarchive event archived = %v, want false", got)
+		t.Fatalf("after an unarchive event archived = %v, want false", show(got))
 	}
 	// Another event about the chat (a mute) leaves it as it is.
 	r.send(&events.Mute{JID: aliceJID, Action: &waSyncAction.MuteAction{Muted: proto.Bool(true), MuteEndTimestamp: proto.Int64(-1)}})
 	if got := r.archivedIn(aliceJID.String()); got == nil || *got {
-		t.Fatalf("a mute changed archived to %v", got)
+		t.Fatalf("a mute changed archived to %v", show(got))
 	}
 	if n := c.writes(); n != 0 {
 		t.Errorf("reading the archive state wrote %d things to WhatsApp", n)
@@ -121,10 +125,10 @@ func TestHistoryConversationCarriesArchived(t *testing.T) {
 		return !ok
 	})
 	if got := r.archivedIn(aliceJID.String()); got == nil || !*got {
-		t.Errorf("an archived history conversation reads archived %v, want true", got)
+		t.Errorf("an archived history conversation reads archived %v, want true", show(got))
 	}
 	if got := r.archivedIn(bobJID.String()); got == nil || *got {
-		t.Errorf("a history conversation in the inbox reads archived %v, want false", got)
+		t.Errorf("a history conversation in the inbox reads archived %v, want false", show(got))
 	}
 	if got := r.archivedIn(groupJID.String()); got != nil {
 		t.Errorf("a history conversation that says nothing reads archived %v, want unknown", *got)
@@ -143,7 +147,7 @@ func TestHistoryConversationCarriesArchived(t *testing.T) {
 		return !ok
 	})
 	if got := r.archivedIn(aliceJID.String()); got == nil || !*got {
-		t.Errorf("a later conversation without the flag changed archived to %v", got)
+		t.Errorf("a later conversation without the flag changed archived to %v", show(got))
 	}
 }
 
@@ -235,3 +239,225 @@ func TestBackfillReadsChatSettingsOnceAndAsksNothing(t *testing.T) {
 }
 
 func ptrTo[T any](v T) *T { return &v }
+
+// historyOf queues one history blob holding conv and waits until it is
+// processed.
+func (r *rig) historyOf(c *fakeClient, path, notif string, ms int64, convs ...*waHistorySync.Conversation) {
+	r.t.Helper()
+	c.history[path] = &waHistorySync.HistorySync{
+		SyncType: waHistorySync.HistorySync_FULL.Enum(), Progress: proto.Uint32(50), Conversations: convs,
+	}
+	r.send(historyNotif(notif, path, ms))
+	eventually(r.t, "the history blob", func() bool {
+		_, _, ok, _ := r.st.NextPendingHistory("whatsapp")
+		return !ok
+	})
+}
+
+func TestAStaleHistoryBlobLeavesANewerArchiveState(t *testing.T) {
+	r := newRig(t, true)
+	c := r.live()
+	r.send(textFrom(aliceJID, aliceJID, "3EB0R4000000000000001", base+1000, "an invented line"))
+	r.send(textFrom(bobJID, bobJID, "3EB0R4000000000000002", base+2000, "an invented line"))
+	// App state says Alice is back in the inbox and Bob is archived.
+	r.send(archiveEvent(aliceJID, false))
+	r.send(archiveEvent(bobJID, true))
+	// A blob built before that says the opposite.
+	line := func(chat types.JID, id string, ms int64) []*waHistorySync.HistorySyncMsg {
+		return []*waHistorySync.HistorySyncMsg{
+			webMsg(chat, chat, id, ms, false, &waE2E.Message{Conversation: proto.String("an invented line")}),
+		}
+	}
+	r.historyOf(c, "/v/stale", "3EB0N4000000000000001", base+9000,
+		&waHistorySync.Conversation{ID: proto.String(aliceJID.String()), Archived: proto.Bool(true), Messages: line(aliceJID, "3EB0R4000000000000003", base+500)},
+		&waHistorySync.Conversation{ID: proto.String(bobJID.String()), Archived: proto.Bool(false), Messages: line(bobJID, "3EB0R4000000000000004", base+600)},
+	)
+	if got := r.archivedIn(aliceJID.String()); got == nil || *got {
+		t.Errorf("a stale blob archived a chat app state put back in the inbox: %v", show(got))
+	}
+	if got := r.archivedIn(bobJID.String()); got == nil || !*got {
+		t.Errorf("a stale blob unarchived a chat app state archived: %v", show(got))
+	}
+}
+
+// racingSettings is whatsmeow's chat settings with a hook that runs inside
+// each read, after the old value is taken: a live archive event landing
+// mid-backfill. failing makes every read fail.
+type racingSettings struct {
+	wastore.ChatSettingsStore
+	mu      sync.Mutex
+	reads   int
+	during  func(types.JID)
+	failing bool
+}
+
+func (s *racingSettings) GetChatSettings(ctx context.Context, chat types.JID) (types.LocalChatSettings, error) {
+	s.mu.Lock()
+	s.reads++
+	during, failing := s.during, s.failing
+	s.mu.Unlock()
+	if failing {
+		return types.LocalChatSettings{}, errors.New("invented settings failure")
+	}
+	got, err := s.ChatSettingsStore.GetChatSettings(ctx, chat)
+	if during != nil {
+		during(chat)
+	}
+	return got, err
+}
+
+func (s *racingSettings) readCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reads
+}
+
+// heldUnknown stores one line in each chat, so each is held with its
+// archive state unknown.
+func heldUnknown(t *testing.T, r *rig, chats ...types.JID) {
+	t.Helper()
+	for i, chat := range chats {
+		m := store.Message{ID: fmt.Sprintf("3EB0R5%015d", i), ChatID: chat.String(), SenderID: chat.String(),
+			TimeMs: base + int64(i+1)*1000, Kind: "text", Text: "an invented line", Source: store.SourceLive}
+		if _, err := r.st.PutMessage("whatsapp", m); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestTheBackfillNeverOverwritesALiveArchiveEvent(t *testing.T) {
+	r := newRig(t, true)
+	heldUnknown(t, r, aliceJID)
+	r.start()
+	dev := r.w.device()
+	if err := dev.ChatSettings.PutArchived(context.Background(), aliceJID, true); err != nil {
+		t.Fatal(err)
+	}
+	// The backfill reads Alice's old setting (archived); before it writes,
+	// an unarchive event lands.
+	rs := &racingSettings{ChatSettingsStore: dev.ChatSettings}
+	rs.during = func(types.JID) {
+		no := false
+		if err := r.st.PutChat("whatsapp", store.ChatInfo{ID: aliceJID.String(), Archived: &no}); err != nil {
+			t.Error(err)
+		}
+	}
+	dev.ChatSettings = rs
+	r.client().dispatch(&events.Connected{})
+	eventually(t, "the backfill", func() bool {
+		v, ok, _ := r.st.NetworkValue("whatsapp", "archivedBackfill")
+		return ok && v != ""
+	})
+	if got := r.archivedIn(aliceJID.String()); got == nil || *got {
+		t.Fatalf("the backfill wrote its old setting over a live unarchive: %v", show(got))
+	}
+}
+
+func TestAFailingSettingsReadIsTriedOncePerRun(t *testing.T) {
+	r := newRig(t, true)
+	heldUnknown(t, r, aliceJID, bobJID)
+	r.start()
+	dev := r.w.device()
+	rs := &racingSettings{ChatSettingsStore: dev.ChatSettings, failing: true}
+	dev.ChatSettings = rs
+	c := r.client()
+	c.dispatch(&events.Connected{})
+	c.dispatch(&events.OfflineSyncCompleted{})
+	// More wake-ups of the worker in the same run.
+	r.historyOf(c, "/v/k1", "3EB0N5000000000000001", base+9000)
+	r.historyOf(c, "/v/k2", "3EB0N5000000000000002", base+9500)
+	if n := rs.readCount(); n != 1 {
+		t.Errorf("a failing backfill read the settings %d times in one run, want 1", n)
+	}
+	if v, _, _ := r.st.NetworkValue("whatsapp", "archivedBackfill"); v != "" {
+		t.Fatalf("a failed backfill was marked done")
+	}
+	// The next start tries again, and with good settings completes.
+	if err := dev.ChatSettings.(*racingSettings).ChatSettingsStore.PutArchived(context.Background(), aliceJID, true); err != nil {
+		t.Fatal(err)
+	}
+	r.restart()
+	r.client().dispatch(&events.Connected{})
+	eventually(t, "the backfill on the next start", func() bool {
+		v, ok, _ := r.st.NetworkValue("whatsapp", "archivedBackfill")
+		return ok && v != ""
+	})
+	if got := r.archivedIn(aliceJID.String()); got == nil || !*got {
+		t.Fatalf("the retried backfill gave %v, want true", show(got))
+	}
+}
+
+func TestANewlyHeldChatTakesItsStoredArchiveSetting(t *testing.T) {
+	r := newRig(t, true)
+	c := r.live()
+	dev := r.w.device()
+	ctx := context.Background()
+	// Archived on the phone before the store held it (its event was
+	// dropped as not held); "keep chats archived" on, as WhatsApp's default.
+	if err := dev.ChatSettings.PutArchived(ctx, aliceJID, true); err != nil {
+		t.Fatal(err)
+	}
+	r.send(textFrom(aliceJID, aliceJID, "3EB0R6000000000000001", base+1000, "an invented line"))
+	if got := r.archivedIn(aliceJID.String()); got == nil || !*got {
+		t.Fatalf("a newly held chat archived on the phone reads %v, want true", show(got))
+	}
+	// A chat with no stored setting stays unknown.
+	r.send(textFrom(bobJID, bobJID, "3EB0R6000000000000002", base+2000, "an invented line"))
+	if got := r.archivedIn(bobJID.String()); got != nil {
+		t.Fatalf("a newly held chat with no setting reads %v, want unknown", *got)
+	}
+	if n := c.requests(); n != 0 {
+		t.Errorf("reading the stored setting asked WhatsApp %d things", n)
+	}
+}
+
+func unarchiveSetting(on bool) *events.UnarchiveChatsSetting {
+	return &events.UnarchiveChatsSetting{Action: &waSyncAction.UnarchiveChatsSetting{UnarchiveChats: proto.Bool(on)}}
+}
+
+func TestANewLineUnarchivesOnlyWhenChatsAreNotKeptArchived(t *testing.T) {
+	r := newRig(t, true)
+	r.live()
+	r.send(textFrom(aliceJID, aliceJID, "3EB0R7000000000000001", base+1000, "an invented line"))
+	r.send(archiveEvent(aliceJID, true))
+	// Never told the setting: WhatsApp's default keeps chats archived.
+	r.send(textFrom(aliceJID, aliceJID, "3EB0R7000000000000002", base+2000, "an invented line"))
+	if got := r.archivedIn(aliceJID.String()); got == nil || !*got {
+		t.Fatalf("with the setting unknown a new line unarchived the chat: %v", show(got))
+	}
+	// "Keep chats archived" on: still archived.
+	r.send(unarchiveSetting(false))
+	r.send(textFrom(aliceJID, aliceJID, "3EB0R7000000000000003", base+3000, "an invented line"))
+	if got := r.archivedIn(aliceJID.String()); got == nil || !*got {
+		t.Fatalf("with chats kept archived a new line unarchived the chat: %v", show(got))
+	}
+	// Off: his own line does nothing, an incoming one brings it back, as
+	// his phone does.
+	r.send(unarchiveSetting(true))
+	r.send(textMine(aliceJID, "3EB0R7000000000000004", base+4000, "an invented answer"))
+	if got := r.archivedIn(aliceJID.String()); got == nil || !*got {
+		t.Fatalf("his own line unarchived the chat: %v", show(got))
+	}
+	r.send(textFrom(aliceJID, aliceJID, "3EB0R7000000000000005", base+5000, "an invented line"))
+	if got := r.archivedIn(aliceJID.String()); got == nil || *got {
+		t.Fatalf("with chats not kept archived a new line left the chat archived: %v", show(got))
+	}
+	// The setting is kept across a restart.
+	r.send(archiveEvent(aliceJID, true))
+	r.restart()
+	c := r.client()
+	c.dispatch(&events.Connected{})
+	c.dispatch(&events.OfflineSyncCompleted{})
+	r.send(textFrom(aliceJID, aliceJID, "3EB0R7000000000000006", base+6000, "an invented line"))
+	if got := r.archivedIn(aliceJID.String()); got == nil || *got {
+		t.Fatalf("after a restart the setting was forgotten: %v", show(got))
+	}
+}
+
+// show prints an archived flag: true, false or unknown.
+func show(b *bool) string {
+	if b == nil {
+		return "unknown"
+	}
+	return fmt.Sprint(*b)
+}
