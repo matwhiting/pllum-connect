@@ -771,3 +771,85 @@ func TestSpamStillStaysOut(t *testing.T) {
 		}
 	}
 }
+
+// Review I-1: the inbox move is the archive move's inverse. Every key is
+// invented.
+func TestAnInboxMoveBringsAnArchivedChatBack(t *testing.T) {
+	h := newHarness(t)
+	at := time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)
+	const request int64 = 2000301
+	tbl := inbox()
+	tbl.LSDeleteThenInsertThread = append(tbl.LSDeleteThenInsertThread, thread(request, table.ENCRYPTED_OVER_WA_ONE_TO_ONE, at, "pending"))
+	h.f.table = tbl
+	h.signIn(t)
+	bob := fmt.Sprint(bobFBID) + "@msgr"
+
+	// Archived on another device, then unarchived: moves only, no rows.
+	h.f.last().dispatch(&table.LSTable{LSMoveThreadToArchivedFolder: []*table.LSMoveThreadToArchivedFolder{{ThreadKey: bobFBID}}})
+	eventually(t, "the archive move", func() bool { a := h.archivedOf(t, bob); return a != nil && *a })
+	h.f.last().dispatch(&table.LSTable{LSMoveThreadToInboxAndUpdateParent: []*table.LSMoveThreadToInboxAndUpdateParent{{ThreadKey: bobFBID, ParentThreadKey: -1}}})
+	eventually(t, "the inbox move", func() bool { a := h.archivedOf(t, bob); return a != nil && !*a })
+
+	// A message request accepted on his phone.
+	req := fmt.Sprint(request) + "@msgr"
+	h.wantArchived(t, "a message request", req, isArchived)
+	h.f.last().dispatch(&table.LSTable{LSMoveThreadToInboxAndUpdateParent: []*table.LSMoveThreadToInboxAndUpdateParent{{ThreadKey: request, ParentThreadKey: -1}}})
+	eventually(t, "the accepted request", func() bool { a := h.archivedOf(t, req); return a != nil && !*a })
+
+	// An inbox move for a thread that is no chat makes none.
+	const stranger int64 = 2000302
+	h.f.last().dispatch(&table.LSTable{LSMoveThreadToInboxAndUpdateParent: []*table.LSMoveThreadToInboxAndUpdateParent{{ThreadKey: stranger, ParentThreadKey: -1}}})
+	h.settle()
+	for _, id := range h.chatIDs(t) {
+		if id == fmt.Sprint(stranger)+"@msgr" || id == fmt.Sprint(stranger) {
+			t.Fatalf("an inbox move made a chat: %s", id)
+		}
+	}
+	if n := len(h.f.written()); n != 0 {
+		t.Errorf("reading the moves wrote %d tasks to Meta", n)
+	}
+}
+
+// Review M-6: a later cutover row may correct what an earlier cutover row
+// filled, but never what the chat's own thread said.
+func TestACutoverRowCorrectsOnlyACutoverRow(t *testing.T) {
+	h := newHarness(t)
+	at := time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)
+	const older int64 = 2000401 // an older thread whose encrypted chat is not listed
+	tbl := inbox()
+	tbl.LSDeleteThenInsertThread = append(tbl.LSDeleteThenInsertThread, thread(older, table.ONE_TO_ONE, at, "e2ee_cutover_archived"))
+	h.f.table = tbl
+	h.signIn(t)
+	chat := fmt.Sprint(older) + "@msgr"
+	h.wantArchived(t, "a chat only a cutover row named", chat, isArchived)
+
+	row := func(tt table.ThreadType, folder string, minute int) {
+		h.f.last().dispatch(&table.LSTable{LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{
+			thread(older, tt, at.Add(time.Duration(minute)*time.Minute), folder),
+		}})
+		h.settle()
+	}
+	row(table.ONE_TO_ONE, "e2ee_cutover", 1)
+	h.wantArchived(t, "a chat after a later cutover row", chat, inTheInbox)
+	row(table.ENCRYPTED_OVER_WA_ONE_TO_ONE, "archived", 2)
+	h.wantArchived(t, "a chat after its own thread's row", chat, isArchived)
+	row(table.ONE_TO_ONE, "e2ee_cutover", 3)
+	h.wantArchived(t, "a chat its own thread named, after a cutover row", chat, isArchived)
+	// A move is the chat's own word too.
+	h.f.last().dispatch(&table.LSTable{LSMoveThreadToInboxAndUpdateParent: []*table.LSMoveThreadToInboxAndUpdateParent{{ThreadKey: older, ParentThreadKey: -1}}})
+	h.settle()
+	row(table.ONE_TO_ONE, "e2ee_cutover_archived", 4)
+	h.wantArchived(t, "a chat a move named, after a cutover row", chat, inTheInbox)
+}
+
+// Review M-3: a restricted person's chat is not in Messenger's Chats.
+func TestARestrictedChatIsNotInbox(t *testing.T) {
+	h := newHarness(t)
+	at := time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)
+	const restricted int64 = 2000501
+	tbl := inbox()
+	tbl.LSDeleteThenInsertThread = append(tbl.LSDeleteThenInsertThread, thread(restricted, table.ENCRYPTED_OVER_WA_ONE_TO_ONE, at, "restricted"))
+	h.f.table = tbl
+	h.signIn(t)
+	h.wantArchived(t, "a restricted chat", fmt.Sprint(restricted)+"@msgr", isArchived)
+}
