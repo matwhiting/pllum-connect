@@ -157,14 +157,15 @@ type SignInPager interface {
 // OlderPages is a network that can fetch history older than what the store
 // holds. server calls FetchOlder when `messages` reaches the oldest stored
 // line of a chat that is not historyComplete, at most once per chat per 10 s,
-// and not again while one is running. It returns how many lines it added.
+// and not again while one is running; never for a `messages` with storeOnly.
+// It returns how many lines it added.
 type OlderPages interface {
 	FetchOlder(ctx context.Context, chatID string) (added int, err error)
 }
 
 // ScrollBack is a network that wants to know when Pllum reads older lines
 // of a chat (a messages page with before, or one that reached the oldest
-// stored line), so its history queue can step aside. It carries no chat:
+// stored line; never a storeOnly page), so its history queue can step aside. It carries no chat:
 // the queue yields for the whole network.
 type ScrollBack interface {
 	ScrolledBack()

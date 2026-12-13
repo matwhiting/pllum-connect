@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"strconv"
 	"testing"
 )
 
@@ -105,8 +106,8 @@ func TestAStoreFromSchemaTenGainsHandles(t *testing.T) {
 	}
 	defer s.Close()
 	var version string
-	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema'`).Scan(&version); err != nil || version != "13" {
-		t.Fatalf("schema = %q, %v; want 13 (through 11)", version, err)
+	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema'`).Scan(&version); err != nil || version != strconv.Itoa(schemaVersion) {
+		t.Fatalf("schema = %q, %v; want %d (through 11)", version, err, schemaVersion)
 	}
 	rows, err := s.db.Query(`SELECT handle FROM participants`)
 	if err != nil {

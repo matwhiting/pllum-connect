@@ -148,6 +148,11 @@ type Chat struct {
 	Participants    []Participant
 	HistoryFromMs   int64
 	HistoryComplete bool
+	// Archived is the network's own archive state: true when the chat is
+	// archived on the network (or is a Messenger message request), false
+	// when it is in the inbox, nil when the network has no archive or the
+	// helper has not heard. Sent only when known.
+	Archived *bool
 }
 
 // ChatInfo is what a network knows about a chat. A nil pointer or a nil
@@ -164,6 +169,7 @@ type ChatInfo struct {
 	ReadForwardOnly bool   // ReadThroughMs only moves the marker forward, never back
 	HistoryComplete *bool
 	ReadOnly        *bool // the chat can no longer be written to (LinkedIn deleted it); its lines stay
+	Archived        *bool // archived on the network (or a Messenger message request); false in the inbox. Read, never written to the network
 	LastActivityMs  int64
 	Participants    []Participant
 }
@@ -1011,6 +1017,7 @@ func (s *Store) PutChat(network string, c ChatInfo) error {
 					ELSE COALESCE(?, read_through_ms) END,
 				history_complete = COALESCE(?, history_complete),
 				read_only = COALESCE(?, read_only),
+				archived = COALESCE(?, archived),
 				last_activity_ms = MAX(last_activity_ms, ?)
 			WHERE network = ? AND chat_id = ?`,
 			c.Kind,
@@ -1018,7 +1025,7 @@ func (s *Store) PutChat(network string, c ChatInfo) error {
 			c.Phone != nil, deref(c.Phone),
 			c.Muted, c.Muted, c.Muted, c.MuteEndMs,
 			c.ReadForwardOnly, c.ReadThroughMs, c.ReadThroughMs, c.HistoryComplete,
-			c.ReadOnly,
+			c.ReadOnly, c.Archived,
 			c.LastActivityMs,
 			network, chat)
 		if err != nil {
