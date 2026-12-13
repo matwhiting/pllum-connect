@@ -163,8 +163,71 @@ func contextInfo(m *waE2E.Message) *waE2E.ContextInfo {
 
 // onMessage writes one message, from the live connection or a history sync.
 func (w *WhatsApp) onMessage(evt *events.Message, source string) error {
-	_, err := w.ingest(evt, source)
-	return err
+	_, had := w.heldChat(evt.Info.Chat)
+	p, err := w.ingest(evt, source)
+	if err != nil || source != store.SourceLive {
+		return err
+	}
+	if !had {
+		w.fillArchiveSetting(evt.Info.Chat)
+	}
+	if p.incoming > 0 {
+		w.unarchiveOnNewLine(evt.Info.Chat)
+	}
+	return nil
+}
+
+// fillArchiveSetting fills a newly held chat's unknown archive state from
+// whatsmeow's stored chat settings: an archive event that came while the
+// chat was not held was dropped, but whatsmeow kept it. A local read; a
+// chat with no setting stays unknown.
+func (w *WhatsApp) fillArchiveSetting(jid types.JID) {
+	chatID, ok := w.heldChat(jid)
+	dev := w.device()
+	if !ok || dev == nil || dev.ID == nil || dev.ChatSettings == nil {
+		return
+	}
+	archived, found, err := w.storedArchive(context.WithoutCancel(w.bg()), dev, norm(jid))
+	if err != nil || !found {
+		return
+	}
+	_ = w.st.PutChat(Name, store.ChatInfo{ID: chatID, Archived: &archived, ArchivedFillOnly: true})
+}
+
+// unarchiveValue is the network value keeping his "Keep chats archived"
+// setting: "1" when it is off (a new message brings an archived chat back
+// to the inbox), "0" when it is on. None kept is WhatsApp's default, on.
+const unarchiveValue = "unarchiveChats"
+
+// onUnarchiveSetting keeps his "Keep chats archived" setting, as app state
+// (a full sync's included) gives it.
+func (w *WhatsApp) onUnarchiveSetting(e *events.UnarchiveChatsSetting) error {
+	if e.Action == nil {
+		return nil
+	}
+	v := "0"
+	if e.Action.GetUnarchiveChats() {
+		v = "1"
+	}
+	return w.st.PutNetworkValue(Name, unarchiveValue, v)
+}
+
+// unarchiveOnNewLine does what his phone does with "Keep chats archived"
+// off: an incoming line brings an archived chat back to the inbox. With it
+// on, or never told, the chat stays archived.
+func (w *WhatsApp) unarchiveOnNewLine(jid types.JID) {
+	if v, _, err := w.st.NetworkValue(Name, unarchiveValue); err != nil || v != "1" {
+		return
+	}
+	chatID, ok := w.heldChat(jid)
+	if !ok {
+		return
+	}
+	if c, ok, err := w.st.Chat(Name, chatID); err != nil || !ok || c.Archived == nil || !*c.Archived {
+		return
+	}
+	no := false
+	_ = w.st.PutChat(Name, store.ChatInfo{ID: chatID, Archived: &no})
 }
 
 // prep is what one message event writes, worked out before anything is
@@ -485,6 +548,18 @@ func (w *WhatsApp) onMute(e *events.Mute) error {
 	}
 	w.armMuteTimer()
 	return nil
+}
+
+// onArchive keeps his phone's archive state for a held chat: archived, or
+// back in the inbox. A full sync's archive events come here too. It is read
+// only: the helper never archives or unarchives on WhatsApp.
+func (w *WhatsApp) onArchive(e *events.Archive) error {
+	chatID, ok := w.heldChat(e.JID)
+	if !ok || e.Action == nil {
+		return nil
+	}
+	archived := e.Action.GetArchived()
+	return w.st.PutChat(Name, store.ChatInfo{ID: chatID, Archived: &archived})
 }
 
 // muteState works out what to store for a mute ending at end (seconds or ms;

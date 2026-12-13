@@ -10,6 +10,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waHistorySync"
+	wastore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
 
@@ -40,8 +41,91 @@ func (w *WhatsApp) historyLoop(ctx context.Context) {
 			return
 		case <-w.kick:
 		}
+		w.backfillArchived(ctx)
 		w.drainHistory(ctx)
 	}
+}
+
+// archivedBackfill is the network value that says backfillArchived ran.
+const archivedBackfill = "archivedBackfill"
+
+// backfillArchived fills the archive state of the chats held from before
+// the helper kept it, once per store, after connect: for each chat whose
+// state is unknown, from whatsmeow's own stored chat settings (what its
+// app-state sync last kept), under the chat's JID or the LID or number the
+// device knows for it. A chat with no setting stays unknown until WhatsApp
+// next sends its archive event. It is a local read: nothing goes to
+// WhatsApp. It runs on the history worker, before any history waiting.
+func (w *WhatsApp) backfillArchived(ctx context.Context) {
+	if v, ok, err := w.st.NetworkValue(Name, archivedBackfill); err != nil || (ok && v != "") {
+		return
+	}
+	if !w.online() {
+		return // after connect: Connected wakes the worker
+	}
+	dev := w.device()
+	if dev == nil || dev.ID == nil || dev.ChatSettings == nil {
+		return
+	}
+	// Once a run: a read that fails is tried again at the next start, not
+	// at every wake-up of the worker.
+	w.mu.Lock()
+	tried := w.backfilled
+	w.backfilled = true
+	w.mu.Unlock()
+	if tried {
+		return
+	}
+	ids, err := w.st.ArchivedUnknown(Name)
+	if err != nil {
+		return
+	}
+	changed := false
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return // not done: the next start tries again
+		}
+		jid, err := types.ParseJID(id)
+		if err != nil || jid.User == "" {
+			continue
+		}
+		archived, found, err := w.storedArchive(ctx, dev, norm(jid))
+		if err != nil {
+			return
+		}
+		if !found {
+			continue
+		}
+		// Fill only: a live archive event that landed since the read wins.
+		if err := w.st.PutChat(Name, store.ChatInfo{ID: id, Archived: &archived, ArchivedFillOnly: true}); err != nil {
+			return
+		}
+		changed = true
+	}
+	if w.st.PutNetworkValue(Name, archivedBackfill, "done") != nil {
+		return
+	}
+	if changed {
+		w.changed()
+	}
+}
+
+// storedArchive is whatsmeow's stored archive setting for a chat, under its
+// JID, else under the LID or number the device knows for it.
+func (w *WhatsApp) storedArchive(ctx context.Context, dev *wastore.Device, jid types.JID) (archived, found bool, err error) {
+	for _, j := range []types.JID{jid, w.known(jid)} {
+		if j.IsEmpty() {
+			continue
+		}
+		s, err := dev.ChatSettings.GetChatSettings(ctx, j)
+		if err != nil {
+			return false, false, err
+		}
+		if s.Found {
+			return s.Archived, true, nil
+		}
+	}
+	return false, false, nil
 }
 
 // drainHistory processes every waiting notification it can.
@@ -377,6 +461,12 @@ func (w *WhatsApp) chatInfo(chatID string, jid types.JID, conv *waHistorySync.Co
 		}
 		muted, endMs := muteState(end != 0, end, w.clock.Now().UnixMilli())
 		info.Muted, info.MuteEndMs = &muted, endMs
+	}
+	if conv.Archived != nil {
+		// A blob is a snapshot from when his phone built it: it fills a
+		// state still unknown, never one app state has given since.
+		archived := conv.GetArchived()
+		info.Archived, info.ArchivedFillOnly = &archived, true
 	}
 	return info
 }

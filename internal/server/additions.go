@@ -112,17 +112,22 @@ func (s *server) sendStatus(ctx context.Context, n network.Network, params json.
 // oldest stored line of a chat whose history is not complete, asks the
 // network (if it can) to fetch older lines. The answer does not wait for it.
 // A page with before is Pllum reading older lines: a network that wants to
-// know (network.ScrollBack) is told.
+// know (network.ScrollBack) is told. A storeOnly page is the store alone:
+// it never asks for older lines and tells the network nothing, so Pllum's
+// background reads cost no network request and never hold a history queue.
 func (s *server) messages(ctx context.Context, n network.Network, params json.RawMessage) (any, error) {
-	page, chatID, before, err := messagesPage(s.store, n.Name(), params)
+	page, p, err := messagesPage(s.store, n.Name(), params)
 	if err != nil {
 		return nil, err
 	}
+	if p.StoreOnly {
+		return messagesResult(page), nil
+	}
 	told := false
 	if !page.HasMore {
-		told = s.askOlder(n, chatID)
+		told = s.askOlder(n, p.ChatID)
 	}
-	if before != "" && !told {
+	if p.Before != "" && !told {
 		scrolledBack(n)
 	}
 	return messagesResult(page), nil

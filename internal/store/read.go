@@ -69,7 +69,7 @@ func decodeCursor(c string) (ms, rid int64, err error) {
 func (s *Store) chatColumns() string {
 	return `rid, chat_id, kind, title, phone, last_activity_ms, last_message_id, last_from_me,
 	unread, (muted <> 0 AND (mute_end_ms <= 0 OR mute_end_ms > ` + strconv.FormatInt(s.nowMs(), 10) + `)),
-	read_only, history_from_ms, history_complete`
+	read_only, history_from_ms, history_complete, archived`
 }
 
 func scanChat(rows interface{ Scan(...any) error }) (Chat, int64, error) {
@@ -77,9 +77,13 @@ func scanChat(rows interface{ Scan(...any) error }) (Chat, int64, error) {
 	var rid int64
 	var title, phone, last sql.NullString
 	var from sql.NullInt64
+	var archived sql.NullBool
 	err := rows.Scan(&rid, &c.ID, &c.Kind, &title, &phone, &c.LastActivityMs, &last, &c.LastFromMe,
-		&c.Unread, &c.Muted, &c.ReadOnly, &from, &c.HistoryComplete)
+		&c.Unread, &c.Muted, &c.ReadOnly, &from, &c.HistoryComplete, &archived)
 	c.Title, c.Phone, c.LastMessageID, c.HistoryFromMs = title.String, phone.String, last.String, from.Int64
+	if archived.Valid {
+		c.Archived = &archived.Bool
+	}
 	return c, rid, err
 }
 
@@ -495,7 +499,7 @@ func (c Chat) MarshalJSON() ([]byte, error) {
 			"handle": nullable(p.Handle),
 		})
 	}
-	return json.Marshal(map[string]any{
+	m := map[string]any{
 		"id":              c.ID,
 		"kind":            c.Kind,
 		"title":           nullable(c.Title),
@@ -509,7 +513,13 @@ func (c Chat) MarshalJSON() ([]byte, error) {
 		"participants":    ps,
 		"historyFromMs":   nullableMs(c.HistoryFromMs),
 		"historyComplete": c.HistoryComplete,
-	})
+	}
+	// archived is optional: left out while unknown, so an older Pllum,
+	// which does not know the field, reads the same Chat as before.
+	if c.Archived != nil {
+		m["archived"] = *c.Archived
+	}
+	return json.Marshal(m)
 }
 
 // MarshalJSON writes the protocol's Message.

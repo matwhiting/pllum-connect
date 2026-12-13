@@ -822,20 +822,25 @@ func (s *server) readMethod(name string) (handler, bool) {
 
 // messagesPage reads one page of a chat's lines, and says which chat it is
 // and the before it was asked with ("" for the newest page).
-func messagesPage(st *store.Store, network string, params json.RawMessage) (page store.MessagePage, chatID, before string, err error) {
-	var p struct {
-		ChatID string `json:"chatID"`
-		Before string `json:"before"`
-		Limit  int    `json:"limit"`
-	}
+// messagesParams are a messages request's parameters. StoreOnly (optional,
+// false when missing) asks for the store alone: the page is answered with
+// nothing asked of the network, not even older lines.
+type messagesParams struct {
+	ChatID    string `json:"chatID"`
+	Before    string `json:"before"`
+	Limit     int    `json:"limit"`
+	StoreOnly bool   `json:"storeOnly"`
+}
+
+func messagesPage(st *store.Store, network string, params json.RawMessage) (page store.MessagePage, p messagesParams, err error) {
 	if err := decode(params, &p); err != nil {
-		return store.MessagePage{}, "", "", err
+		return store.MessagePage{}, p, err
 	}
 	if p.ChatID == "" {
-		return store.MessagePage{}, "", "", badRequest
+		return store.MessagePage{}, p, badRequest
 	}
 	page, err = st.Messages(network, p.ChatID, p.Before, p.Limit)
-	return page, p.ChatID, p.Before, err
+	return page, p, err
 }
 
 func messagesResult(page store.MessagePage) map[string]any {

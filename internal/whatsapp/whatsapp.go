@@ -114,6 +114,7 @@ type WhatsApp struct {
 	retrying    bool // a history retry is due
 	tries       map[int64]int
 	worker      sync.WaitGroup
+	backfilled  bool // backfillArchived was tried this run (done or not)
 
 	hmu       sync.Mutex
 	hChats    map[string]bool // chats the history sync has written this run
@@ -564,6 +565,10 @@ func (w *WhatsApp) handle(cli waClient, evt any) (ok bool) {
 		return w.done(w.onReceipt(e))
 	case *events.Mute:
 		return w.done(w.onMute(e))
+	case *events.Archive:
+		return w.done(w.onArchive(e))
+	case *events.UnarchiveChatsSetting:
+		return w.onUnarchiveSetting(e) == nil
 	case *events.MarkChatAsRead:
 		return w.done(w.onMarkChatAsRead(e))
 	case *events.PushName:

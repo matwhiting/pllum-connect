@@ -3,6 +3,7 @@ package linkedin
 import (
 	"cmp"
 	"encoding/json"
+	"slices"
 	"strings"
 
 	"go.mau.fi/mautrix-linkedin/pkg/linkedingo"
@@ -119,8 +120,9 @@ func (l *LinkedIn) chatInfo(c linkedingo.Conversation) store.ChatInfo {
 
 // storeConversation writes a conversation's chat, and reports whether it has
 // activity newer than the store had for it (or is new): whether what came in
-// it needs fetching. Spam is left out.
-func (l *LinkedIn) storeConversation(c linkedingo.Conversation) (changed bool) {
+// it needs fetching. Spam is left out. folder is the folder a listing page
+// was asked for ("INBOX", "ARCHIVE"), or "" where none was (archivedOf).
+func (l *LinkedIn) storeConversation(c linkedingo.Conversation, folder string) (changed bool) {
 	id := urnString(c.EntityURN)
 	if !isConversation(id) || skipped(c) {
 		return false
@@ -129,13 +131,39 @@ func (l *LinkedIn) storeConversation(c linkedingo.Conversation) (changed bool) {
 	if err != nil {
 		return false
 	}
-	if l.st.PutChat(Name, l.chatInfo(c)) != nil {
+	info := l.chatInfo(c)
+	info.Archived = archivedOf(c, folder)
+	if l.st.PutChat(Name, info) != nil {
 		return false
 	}
 	if !had {
 		return true
 	}
 	return !c.LastActivityAt.IsZero() && c.LastActivityAt.UnixMilli() > prev.LastActivityMs
+}
+
+// archivedOf is what a conversation says of its archive state on LinkedIn:
+// its categories holding INBOX is in the inbox (false), ARCHIVE without
+// INBOX archived (true). When they name neither, the folder a listing page
+// was asked for says (INBOX false, ARCHIVE true); with no folder (the
+// catch-up by the sync token, realtime) it is nil, which keeps what the
+// store holds. It is read only: the helper never moves a conversation.
+func archivedOf(c linkedingo.Conversation, folder string) *bool {
+	inbox, archive := slices.Contains(c.Categories, "INBOX"), slices.Contains(c.Categories, "ARCHIVE")
+	var archived bool
+	switch {
+	case inbox:
+		archived = false
+	case archive:
+		archived = true
+	case folder == "INBOX":
+		archived = false
+	case folder == "ARCHIVE":
+		archived = true
+	default:
+		return nil
+	}
+	return &archived
 }
 
 // readOnly makes a chat LinkedIn deleted read-only; its lines stay.

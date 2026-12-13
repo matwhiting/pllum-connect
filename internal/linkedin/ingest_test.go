@@ -2,6 +2,7 @@ package linkedin
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -414,6 +415,95 @@ func TestPublicIDReadsOnlyAnInProfileURL(t *testing.T) {
 	} {
 		if got := publicID(c.url); got != c.want {
 			t.Errorf("publicID(%q) = %q, want %q", c.url, got, c.want)
+		}
+	}
+}
+
+// archivedIn is a held chat's archived flag, nil while unknown.
+func (r *rig) archivedIn(id string) *bool {
+	r.t.Helper()
+	return r.chat(id).Archived
+}
+
+// wantArchived fails unless the chat's archived flag reads want (nil:
+// unknown).
+func wantArchived(t *testing.T, r *rig, what, id string, want *bool) {
+	t.Helper()
+	got := r.archivedIn(id)
+	switch {
+	case want == nil && got != nil:
+		t.Errorf("%s reads archived %v, want unknown", what, *got)
+	case want != nil && got == nil:
+		t.Errorf("%s reads archived unknown, want %v", what, *want)
+	case want != nil && *got != *want:
+		t.Errorf("%s reads archived %v, want %v", what, *got, *want)
+	}
+}
+
+var (
+	isArchived = func() *bool { b := true; return &b }()
+	inTheInbox = func() *bool { b := false; return &b }()
+)
+
+// LinkedIn's archive state is read from a conversation's categories, never
+// written. Every URN and name here is invented.
+func TestLinkedInArchiveCategoryIsArchived(t *testing.T) {
+	r, c := liveWith(t)
+	wantArchived(t, r, "a conversation in INBOX", convURN(1), inTheInbox)
+
+	archived := conv(2, start)
+	archived.Categories = []string{"ARCHIVE"}
+	both := conv(3, start)
+	both.Categories = []string{"ARCHIVE", "INBOX"}
+	neither := conv(4, start)
+	neither.Categories = []string{"PRIMARY_INBOX"}
+	none := conv(5, start)
+	none.Categories = nil
+	for _, cv := range []linkedingo.Conversation{archived, both, neither, none} {
+		c.dispatch(convEvent(cv))
+	}
+	r.idle()
+	wantArchived(t, r, "a conversation in ARCHIVE", convURN(2), isArchived)
+	wantArchived(t, r, "a conversation in INBOX and ARCHIVE", convURN(3), inTheInbox)
+	wantArchived(t, r, "a realtime conversation in neither", convURN(4), nil)
+	wantArchived(t, r, "a realtime conversation with no categories", convURN(5), nil)
+
+	// A later copy that names neither keeps what is held.
+	again := conv(2, start.Add(time.Minute))
+	again.Categories = []string{"PRIMARY_INBOX"}
+	c.dispatch(convEvent(again))
+	again.Categories = nil
+	c.dispatch(convEvent(again))
+	r.idle()
+	wantArchived(t, r, "an archived conversation sent again naming neither", convURN(2), isArchived)
+}
+
+func TestARealtimeMoveBackToInboxClearsIt(t *testing.T) {
+	r, c := liveWith(t)
+	moved := conv(1, start)
+	moved.Categories = []string{"ARCHIVE"}
+	c.dispatch(convEvent(moved))
+	r.idle()
+	wantArchived(t, r, "an archived conversation", convURN(1), isArchived)
+	moved.Categories = []string{"INBOX", "PRIMARY_INBOX"}
+	moved.LastActivityAt = ms(start.Add(time.Minute))
+	c.dispatch(convEvent(moved))
+	r.idle()
+	wantArchived(t, r, "a conversation moved back to the inbox", convURN(1), inTheInbox)
+
+	// A new message's conversation carries its categories too.
+	moved.Categories = []string{"ARCHIVE"}
+	m := text(1, 901, alice(), start.Add(2*time.Minute), "an invented line")
+	m.Conversation = moved
+	c.dispatch(messageEvent(m))
+	r.idle()
+	wantArchived(t, r, "a conversation a message says is archived", convURN(1), isArchived)
+	if n := len(r.f.namesSince(0)); n == 0 {
+		t.Fatalf("no calls were recorded at all")
+	}
+	for _, name := range r.f.namesSince(0) {
+		if strings.Contains(strings.ToLower(name), "archive") {
+			t.Errorf("reading the archive state asked LinkedIn %s", name)
 		}
 	}
 }

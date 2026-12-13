@@ -820,3 +820,43 @@ func TestHistoryPagedKeepsWhyItStopped(t *testing.T) {
 		}
 	})
 }
+
+// A listing page says which folder its conversations are in when they
+// carry no categories of their own. Every URN here is invented.
+func TestAnArchiveListingPageMarksItsChats(t *testing.T) {
+	r := newRig(t)
+	bare := func(n int, at time.Time, cats ...string) linkedingo.Conversation {
+		c := conv(n, at)
+		c.Categories = cats
+		return c
+	}
+	r.f.cursorPage = func(string) *linkedingo.CollectionResponse[linkedingo.ConversationCursorMetadata, linkedingo.Conversation] {
+		return cursorPageOf("", bare(201, start.Add(-time.Hour)), bare(202, start.Add(-2*time.Hour), "PRIMARY_INBOX"))
+	}
+	r.f.archivePage = func(string) *linkedingo.CollectionResponse[linkedingo.ConversationCursorMetadata, linkedingo.Conversation] {
+		return cursorPageOf("", bare(203, start.Add(-3*time.Hour)), bare(204, start.Add(-4*time.Hour), "ARCHIVE"),
+			bare(205, start.Add(-5*time.Hour), "INBOX"))
+	}
+	if err := r.login(validSession()); err != nil {
+		t.Fatal(err)
+	}
+	r.waitState(network.Live, "")
+	r.idle()
+	wantArchived(t, r, "an INBOX page's conversation with no categories", convURN(201), inTheInbox)
+	wantArchived(t, r, "an INBOX page's conversation naming neither", convURN(202), inTheInbox)
+	wantArchived(t, r, "an ARCHIVE page's conversation with no categories", convURN(203), isArchived)
+	wantArchived(t, r, "an ARCHIVE page's conversation in ARCHIVE", convURN(204), isArchived)
+	wantArchived(t, r, "a conversation whose own categories say INBOX", convURN(205), inTheInbox)
+
+	// The catch-up by the sync token names no folder: a conversation with
+	// no categories there keeps what is held.
+	r.f.syncPage = func(string) *linkedingo.CollectionResponse[linkedingo.ConversationSyncMetadata, linkedingo.Conversation] {
+		return syncPageOf([]linkedingo.Conversation{bare(203, start.Add(time.Minute))})
+	}
+	r.f.last().dispatch(&linkedingo.ClientConnection{})
+	r.idle()
+	if got := r.chat(convURN(203)).LastActivityMs; got != start.Add(time.Minute).UnixMilli() {
+		t.Fatalf("the catch-up did not store the conversation (activity %d)", got)
+	}
+	wantArchived(t, r, "an archived conversation the catch-up sent without categories", convURN(203), isArchived)
+}

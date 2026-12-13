@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"path/filepath"
+	"strconv"
 	"testing"
 )
 
@@ -117,8 +118,8 @@ func TestUnreadSurvivesTheUpgradeToOlderLines(t *testing.T) {
 			}
 			defer s.Close()
 			var version string
-			if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema'`).Scan(&version); err != nil || version != "13" {
-				t.Fatalf("schema = %q, %v; want 13", version, err)
+			if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema'`).Scan(&version); err != nil || version != strconv.Itoa(schemaVersion) {
+				t.Fatalf("schema = %q, %v; want %d", version, err, schemaVersion)
 			}
 			var handle sql.NullString
 			if err := s.db.QueryRow(`SELECT handle FROM participants WHERE participant_id = ?`, otherChat).Scan(&handle); err != nil {

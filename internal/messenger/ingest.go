@@ -34,6 +34,59 @@ import (
 // counted, never a chat, as the library's own connector leaves them.
 const folderSpam = "spam"
 
+// folderArchived is what a thread's folder says of its chat's archive
+// state: the inbox (and an older thread cut over from it) is not archived;
+// the archive, message requests (pending, other, and their cutover forms)
+// and a restricted person's chats are, since none of them is in his Chats.
+// ok is false for an empty or any other folder, which keeps what the store
+// holds. Spam is never a chat. It is read only: the helper never moves a
+// thread.
+func folderArchived(folder string) (archived, ok bool) {
+	switch folder {
+	case "inbox", "e2ee_cutover":
+		return false, true
+	case "archived", "e2ee_cutover_archived",
+		"pending", "other", "e2ee_cutover_pending", "e2ee_cutover_other",
+		"restricted":
+		return true, true
+	}
+	return false, false
+}
+
+// cutoverArchived is the network value prefix marking a chat whose archive
+// state an older thread's cutover folder gave ("cutoverArchived.<chat>"):
+// a later cutover row may correct it, but not a state the chat's own
+// thread, or a move, gave.
+const cutoverArchived = "cutoverArchived."
+
+// setArchived writes a chat's archive state as its own thread (a row, a
+// move) gives it, dropping any cutover mark.
+func (m *Messenger) setArchived(info store.ChatInfo, archived bool) bool {
+	info.Archived = &archived
+	if m.st.PutChat(Name, info) != nil {
+		return false
+	}
+	m.clearCutoverMark(info.ID)
+	return true
+}
+
+func (m *Messenger) clearCutoverMark(chat string) {
+	if v, ok, err := m.st.NetworkValue(Name, cutoverArchived+chat); err == nil && ok && v != "" {
+		_ = m.st.PutNetworkValue(Name, cutoverArchived+chat, "")
+	}
+}
+
+// cutoverMay reports whether an older thread's cutover folder may give a
+// chat's archive state: while the state is unknown, or was itself given
+// by a cutover folder.
+func (m *Messenger) cutoverMay(chat string) bool {
+	if m.archivedUnknown(chat) {
+		return true
+	}
+	v, ok, err := m.st.NetworkValue(Name, cutoverArchived+chat)
+	return err == nil && ok && v != ""
+}
+
 // body is what a line shows.
 type body struct {
 	kind    string
@@ -296,6 +349,23 @@ func (m *Messenger) ingest(tbl *table.LSTable, source string) {
 			}
 		}
 	}
+	// Archived, or back in the inbox (unarchived, a request accepted), on
+	// another device: the chat a held thread places follows. A thread that
+	// is no chat (spam, never placed) makes none. The two moves are read
+	// together, so neither is a one-way path.
+	move := func(key int64, archived bool) {
+		if chat, ok := m.placeKey(tc, key); ok && !m.archivedUnheld(chat) {
+			if m.setArchived(store.ChatInfo{ID: chat}, archived) {
+				changed = true
+			}
+		}
+	}
+	for _, mv := range tbl.LSMoveThreadToArchivedFolder {
+		move(mv.ThreadKey, true)
+	}
+	for _, mv := range tbl.LSMoveThreadToInboxAndUpdateParent {
+		move(mv.ThreadKey, false)
+	}
 	for _, u := range tbl.LSSyncUpdateThreadName {
 		if chat, ok := m.placeKey(tc, u.ThreadKey); ok && !isEncryptedChat(chat) {
 			title := u.ThreadName
@@ -552,7 +622,35 @@ func (m *Messenger) writeThread(tc *tableCtx, r threadRow) bool {
 		muted, end := muteOf(r.muteMs)
 		info.Muted, info.MuteEndMs = &muted, end
 	}
+	archived, ok := folderArchived(r.folder)
+	switch {
+	case ok && !cutover:
+		return m.setArchived(info, archived)
+	case ok && m.cutoverMay(p.chat):
+		// An older thread's cutover folder gives a chat's state only when
+		// the chat's own thread has not said: it is the encrypted thread's.
+		info.Archived = &archived
+		if m.st.PutChat(Name, info) != nil {
+			return false
+		}
+		_ = m.st.PutNetworkValue(Name, cutoverArchived+p.chat, "1")
+		return true
+	}
 	return m.st.PutChat(Name, info) == nil
+}
+
+// archivedUnheld reports whether the store holds no such chat (or cannot
+// say): a move names a thread, and makes no chat.
+func (m *Messenger) archivedUnheld(chat string) bool {
+	_, ok, err := m.st.Chat(Name, chat)
+	return err != nil || !ok
+}
+
+// archivedUnknown reports whether the store holds no archive state for a
+// chat (or no chat).
+func (m *Messenger) archivedUnknown(chat string) bool {
+	c, ok, err := m.st.Chat(Name, chat)
+	return err == nil && (!ok || c.Archived == nil)
 }
 
 // withSelf is a list of people with him added (once, marked), when his

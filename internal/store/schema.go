@@ -2,7 +2,7 @@ package store
 
 // schemaVersion is the version written to meta. An older store is brought up
 // to it; a store from a newer helper is refused rather than guessed at.
-const schemaVersion = 13 // 2 added beeper_ids; 3 messages.early; 4 messages.copied; 5 the outbox's write; 6 one row per transaction; 7 the caller's send key; 8 chats.mute_end_ms; 9 stored exact-time twins folded; 10 outgoing.line_id; 11 participants.handle; 12 messages.older; 13 outgoing.fail_step
+const schemaVersion = 14 // 2 added beeper_ids; 3 messages.early; 4 messages.copied; 5 the outbox's write; 6 one row per transaction; 7 the caller's send key; 8 chats.mute_end_ms; 9 stored exact-time twins folded; 10 outgoing.line_id; 11 participants.handle; 12 messages.older; 13 outgoing.fail_step; 14 chats.archived
 
 // schema makes every table. Every key starts with network, so each network
 // keeps to its own rows. Chats and messages have an integer rid, stable for
@@ -33,6 +33,7 @@ var schema = []string{
 		history_from_ms  INTEGER,
 		history_complete INTEGER NOT NULL DEFAULT 0,
 		read_through_ms  INTEGER NOT NULL DEFAULT 0,
+		archived         INTEGER,
 		UNIQUE (network, chat_id)
 	)`,
 	`CREATE INDEX IF NOT EXISTS chats_activity ON chats (network, last_activity_ms DESC, rid DESC)`,
@@ -247,6 +248,7 @@ var addedColumns = []struct{ table, column, definition string }{
 	{"participants", "handle", "TEXT"},                     // 11
 	{"messages", "older", "INTEGER NOT NULL DEFAULT 0"},    // 12: every line held before stays as it counted
 	{"outgoing", "fail_step", "TEXT"},                      // 13: a write failed before it has no step
+	{"chats", "archived", "INTEGER"},                       // 14: NULL until the network says (unknown); 1 archived, 0 in the inbox
 }
 
 // lateSchema runs after addedColumns, on every open: what needs a column an

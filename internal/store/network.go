@@ -307,3 +307,33 @@ func (s *Store) HoldsUnreadable(network, chatID string) bool {
 			AND kind IN ('undecryptable', 'unavailable') LIMIT 1`, network, chat).Scan(&one)
 	return err == nil
 }
+
+// ArchivedUnknown is every chat of the network whose archived state the
+// store has not been told (archived NULL), by chat ID. Chats Beeper's copy
+// alone holds are left out: no network names them.
+func (s *Store) ArchivedUnknown(network string) ([]string, error) {
+	if err := s.ready(); err != nil {
+		return nil, err
+	}
+	if network == "" {
+		return nil, errBadRequest
+	}
+	rows, err := s.db.Query(`SELECT chat_id FROM chats WHERE network = ? AND archived IS NULL AND chat_id NOT LIKE ? ORDER BY chat_id`,
+		network, unplacedPrefix+"%")
+	if err != nil {
+		return nil, dbErr(err)
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, dbErr(err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, dbErr(err)
+	}
+	return ids, nil
+}
