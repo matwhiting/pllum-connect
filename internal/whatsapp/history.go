@@ -60,9 +60,12 @@ func (w *WhatsApp) backfillArchived(ctx context.Context) {
 	if v, ok, err := w.st.NetworkValue(Name, archivedBackfill); err != nil || (ok && v != "") {
 		return
 	}
-	dev := w.device()
-	if dev == nil || dev.ID == nil || dev.ChatSettings == nil || !w.online() {
+	if !w.online() {
 		return // after connect: Connected wakes the worker
+	}
+	dev := w.device()
+	if dev == nil || dev.ID == nil || dev.ChatSettings == nil {
+		return
 	}
 	// Once a run: a read that fails is tried again at the next start, not
 	// at every wake-up of the worker.
