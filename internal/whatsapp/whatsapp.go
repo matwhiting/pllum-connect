@@ -564,6 +564,8 @@ func (w *WhatsApp) handle(cli waClient, evt any) (ok bool) {
 		return w.done(w.onReceipt(e))
 	case *events.Mute:
 		return w.done(w.onMute(e))
+	case *events.Archive:
+		return w.done(w.onArchive(e))
 	case *events.MarkChatAsRead:
 		return w.done(w.onMarkChatAsRead(e))
 	case *events.PushName:

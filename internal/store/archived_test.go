@@ -151,3 +151,23 @@ func TestSchema13UpgradesWithArchivedUnknown(t *testing.T) {
 		t.Fatalf("after the upgrade archived = %v, want true", got)
 	}
 }
+
+func TestArchivedUnknownListsOnlyChatsNotYetHeard(t *testing.T) {
+	s := openTest(t)
+	put(t, s, text(phoneChat, "3EB0A0006", base, "one"))
+	put(t, s, text(otherChat, "3EB0A0007", base+1000, "two"))
+	put(t, s, text(groupChat, "3EB0A0008", base+2000, "three"))
+	if err := s.PutChat(net, ChatInfo{ID: otherChat, Archived: ptr(false)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutChat("messenger", ChatInfo{ID: "1000001", LastActivityMs: base}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ArchivedUnknown(net)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != phoneChat || got[1] != groupChat {
+		t.Fatalf("ArchivedUnknown = %v, want the first chat and the group only", got)
+	}
+}

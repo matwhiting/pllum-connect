@@ -487,6 +487,18 @@ func (w *WhatsApp) onMute(e *events.Mute) error {
 	return nil
 }
 
+// onArchive keeps his phone's archive state for a held chat: archived, or
+// back in the inbox. A full sync's archive events come here too. It is read
+// only: the helper never archives or unarchives on WhatsApp.
+func (w *WhatsApp) onArchive(e *events.Archive) error {
+	chatID, ok := w.heldChat(e.JID)
+	if !ok || e.Action == nil {
+		return nil
+	}
+	archived := e.Action.GetArchived()
+	return w.st.PutChat(Name, store.ChatInfo{ID: chatID, Archived: &archived})
+}
+
 // muteState works out what to store for a mute ending at end (seconds or ms;
 // -1 or 0 for ever) as of now: whether the chat is muted, and when the mute
 // ends in ms (0 for ever or not muted). A mute that has already ended is not
